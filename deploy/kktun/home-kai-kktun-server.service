@@ -1,0 +1,24 @@
+[Unit]
+Description=KKTun transport to the HomeKai WireGuard hub
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+EnvironmentFile=/etc/home-kai-kktun/server.env
+LoadCredential=token:/etc/home-kai-kktun/token
+LoadCredential=tls.key:/etc/home-kai-kktun/tls.key
+LoadCredential=tls.crt:/etc/home-kai-kktun/tls.crt
+LoadCredential=targets:/etc/home-kai-kktun/targets
+LoadCredential=egress.json:/etc/home-kai-kktun/egress.json
+ExecStart=/usr/local/libexec/home-kai-kktun-server -listen ${H2_LISTEN} -quic-listen ${QUIC_LISTEN} -udp-relay -token-file ${CREDENTIALS_DIRECTORY}/token -cert ${CREDENTIALS_DIRECTORY}/tls.crt -key ${CREDENTIALS_DIRECTORY}/tls.key -allowed-targets-file ${CREDENTIALS_DIRECTORY}/targets -egress-policy ${CREDENTIALS_DIRECTORY}/egress.json
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

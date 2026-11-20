@@ -1,0 +1,31 @@
+[Unit]
+Description=WireGuard peer link over KKTun
+Wants=network-online.target
+BindsTo=wg-quick@kai0.service
+PartOf=wg-quick@kai0.service
+After=network-online.target wg-quick@kai0.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+DynamicUser=yes
+RuntimeDirectory=home-kai-kktun-client
+EnvironmentFile=/etc/home-kai-kktun/link.env
+LoadCredential=hops.json:/etc/home-kai-kktun/hops.json
+ExecStartPre=+/usr/local/libexec/home-kai-kktun-peer prepare
+ExecStart=/usr/local/libexec/home-kai-kktun-peer run
+ExecStartPost=+/usr/local/libexec/home-kai-kktun-peer select
+ExecStopPost=+/usr/local/libexec/home-kai-kktun-peer restore
+TimeoutStartSec=25
+TimeoutStopSec=8
+KillSignal=SIGINT
+Restart=always
+RestartSec=8
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=wg-quick@kai0.service

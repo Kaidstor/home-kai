@@ -1,0 +1,81 @@
+#!/usr/bin/python3
+import ipaddress
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def wg(*args):
+    return subprocess.check_output(["/usr/bin/wg", *args], text=True).strip()
+
+
+def configured_peer(interface, hub):
+    matches = []
+    peer = None
+    for raw in Path(f"/etc/wireguard/{interface}.conf").read_text().splitlines():
+        line = raw.partition("#")[0].strip()
+        if line.startswith("["):
+            peer = {} if line.lower() == "[peer]" else None
+            if peer is not None:
+                matches.append(peer)
+        elif peer is not None and "=" in line:
+            key, value = (v.strip() for v in line.split("=", 1))
+            key = key.lower()
+            if key in ("publickey", "endpoint", "allowedips"):
+                peer[key] = ",".join(filter(None, (peer.get(key), value)))
+    peers = [p for p in matches if any(hub in ipaddress.ip_network(s.strip(), strict=False)
+                                        for s in p.get("allowedips", "").split(",") if s.strip())]
+    if len(peers) != 1 or not peers[0].get("endpoint"):
+        raise RuntimeError("expected one configured WireGuard peer for the hub")
+    return peers[0]["publickey"], peers[0]["endpoint"]
+
+
+def main():
+    action = sys.argv[1]
+    interface = os.environ["WG_INTERFACE"]
+    hub = ipaddress.ip_address(os.environ["OVERLAY_HUB"])
+    listen = os.environ["LINK_LISTEN"]
+    run_dir = Path(os.environ["RUNTIME_DIRECTORY"])
+    source = run_dir / "source"
+    if action == "run":
+        binary = "/usr/local/libexec/home-kai-kktun-udp-link"
+        os.execv(binary, [binary, str(Path(os.environ["CREDENTIALS_DIRECTORY"]) / "hops.json"),
+                          listen, source.read_text().strip(), os.environ["WG_TARGET"]])
+    if action == "restore" and not Path("/sys/class/net", interface).exists():
+        return
+    key, direct = configured_peer(interface, hub)
+    endpoints = dict(line.split("\t", 1) for line in wg("show", interface, "endpoints").splitlines())
+    if action == "prepare":
+        if key not in endpoints:
+            raise RuntimeError("configured WireGuard peer is absent")
+        port = int(wg("show", interface, "listen-port"))
+        if not 0 < port < 65536:
+            raise RuntimeError("WireGuard has no local UDP port")
+        with tempfile.NamedTemporaryFile(dir=run_dir, mode="w", delete=False) as output:
+            output.write(f"127.0.0.1:{port}\n")
+            os.fchmod(output.fileno(), 0o644)
+        os.replace(output.name, source)
+        return
+    if action == "select":
+        if key not in endpoints:
+            raise RuntimeError("configured WireGuard peer is absent")
+        wg("set", interface, "peer", key, "endpoint", listen)
+        subprocess.run(["/usr/bin/ping", "-n", "-I", interface, "-c", "2", "-w", "5", str(hub)],
+                       stdout=subprocess.DEVNULL, check=True)
+        if dict(line.split("\t", 1) for line in wg("show", interface, "endpoints").splitlines()).get(key) != listen:
+            raise RuntimeError("peer moved off the KKTun endpoint during activation")
+        print("WireGuard traffic reached the hub over KKTun", flush=True)
+    elif action == "restore":
+        if endpoints.get(key) == listen:
+            wg("set", interface, "peer", key, "endpoint", direct)
+            subprocess.run(["/usr/bin/ping", "-n", "-I", interface, "-c", "1", "-w", "2", str(hub)],
+                           stdout=subprocess.DEVNULL)
+            print("Restored the endpoint from the WireGuard configuration", flush=True)
+    else:
+        raise ValueError("unknown action")
+
+
+if __name__ == "__main__":
+    main()
