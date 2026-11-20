@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"encoding/hex"
 	"fmt"
-	"net"
 	"net/netip"
 	"os/exec"
 	"strconv"
@@ -108,24 +107,28 @@ func (d *darwinDevice) SyncRoutes(prefixes []netip.Prefix) error {
 }
 
 func (d *darwinDevice) ApplyPeers(peers []PeerConfig) error {
+	current, err := d.Peers()
+	if err != nil {
+		return err
+	}
+	cfgs, err := toWGPeerConfigs(peers, current)
+	if err != nil {
+		return err
+	}
 	var b strings.Builder
-	b.WriteString("replace_peers=true\n")
-	for _, p := range peers {
+	for _, p := range cfgs {
 		fmt.Fprintf(&b, "public_key=%s\n", hex.EncodeToString(p.PublicKey[:]))
-		if p.Endpoint != "" {
-			// UAPI wants a resolved ip:port.
-			ua, err := net.ResolveUDPAddr("udp", p.Endpoint)
-			if err != nil {
-				return fmt.Errorf("resolve endpoint %q: %w", p.Endpoint, err)
-			}
-			fmt.Fprintf(&b, "endpoint=%s\n", ua.String())
+		if p.Remove {
+			b.WriteString("remove=true\n")
+			continue
 		}
-		if p.Keepalive > 0 {
-			fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", int(p.Keepalive.Seconds()))
+		if p.Endpoint != nil {
+			fmt.Fprintf(&b, "endpoint=%s\n", p.Endpoint.String())
 		}
+		fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", int(p.PersistentKeepaliveInterval.Seconds()))
 		b.WriteString("replace_allowed_ips=true\n")
 		for _, pfx := range p.AllowedIPs {
-			fmt.Fprintf(&b, "allowed_ip=%s\n", pfx.Masked().String())
+			fmt.Fprintf(&b, "allowed_ip=%s\n", pfx.String())
 		}
 	}
 	return d.dev.IpcSet(b.String())

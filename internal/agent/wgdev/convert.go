@@ -7,10 +7,13 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
-func toWGPeerConfigs(peers []PeerConfig) ([]wgtypes.PeerConfig, error) {
+func toWGPeerConfigs(peers []PeerConfig, current []PeerStatus) ([]wgtypes.PeerConfig, error) {
 	out := make([]wgtypes.PeerConfig, 0, len(peers))
+	want := make(map[wgtypes.Key]bool, len(peers))
 	for _, p := range peers {
-		pc := wgtypes.PeerConfig{PublicKey: p.PublicKey, ReplaceAllowedIPs: true}
+		want[p.PublicKey] = true
+		ka := p.Keepalive
+		pc := wgtypes.PeerConfig{PublicKey: p.PublicKey, ReplaceAllowedIPs: true, PersistentKeepaliveInterval: &ka}
 		for _, pfx := range p.AllowedIPs {
 			pc.AllowedIPs = append(pc.AllowedIPs, net.IPNet{
 				IP:   pfx.Masked().Addr().AsSlice(),
@@ -24,11 +27,12 @@ func toWGPeerConfigs(peers []PeerConfig) ([]wgtypes.PeerConfig, error) {
 			}
 			pc.Endpoint = ua
 		}
-		if p.Keepalive > 0 {
-			ka := p.Keepalive
-			pc.PersistentKeepaliveInterval = &ka
-		}
 		out = append(out, pc)
+	}
+	for _, p := range current {
+		if !want[p.PublicKey] {
+			out = append(out, wgtypes.PeerConfig{PublicKey: p.PublicKey, Remove: true})
+		}
 	}
 	return out, nil
 }

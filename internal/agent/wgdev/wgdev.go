@@ -33,7 +33,7 @@ type PeerStatus struct {
 type Device interface {
 	// Name of the OS interface (kai0 on Linux, utunN on macOS).
 	Name() string
-	// ApplyPeers replaces the full peer set (idempotent, ReplacePeers).
+	// ApplyPeers reconciles membership without discarding unchanged peers' sessions.
 	ApplyPeers(peers []PeerConfig) error
 	// Peers returns runtime peer state.
 	Peers() ([]PeerStatus, error)

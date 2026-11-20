@@ -154,11 +154,15 @@ func (d *linuxDevice) SyncRoutes(prefixes []netip.Prefix) error {
 }
 
 func (d *linuxDevice) ApplyPeers(peers []PeerConfig) error {
-	cfgs, err := toWGPeerConfigs(peers)
+	current, err := d.Peers()
 	if err != nil {
 		return err
 	}
-	return d.wg.ConfigureDevice(linkName, wgtypes.Config{ReplacePeers: true, Peers: cfgs})
+	cfgs, err := toWGPeerConfigs(peers, current)
+	if err != nil {
+		return err
+	}
+	return d.wg.ConfigureDevice(linkName, wgtypes.Config{Peers: cfgs})
 }
 
 func (d *linuxDevice) SetPrivateKey(key wgtypes.Key) error {
