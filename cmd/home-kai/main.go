@@ -56,6 +56,14 @@ const usage = `home-kai — админский CLI оверлей-сети home-
   agent up|down|status                         запуск и остановка службы kai-agent
                                                (launchd/systemd; up и down перезапускаются через sudo)
 
+Публичный HTTPS (через SSH на хаб, без токена координатора):
+  publish <имя> --port <1..65535>             открыть HTTP-сервис этой машины в интернете, включая WebSocket
+  publish list                                показать адреса и порты опубликованных сервисов
+  publish remove <имя>                        закрыть публичный адрес, оставив сервис запущенным
+  Имя — строчные латинские буквы, цифры и дефис. Нужен доступ с хаба к порту на IP home-kai.
+  SSH-хост берётся из KAI_PUBLISH_SSH или поля ssh в ~/.config/kai/publish.json рядом с admin.json.
+  На хабе нужны /etc/kai/publish.json и Traefik. При смене цели сначала удали прежний маршрут.
+
 Служебное:
   login --url <URL> --fingerprint <HEX> [--token-ref <проект>/<KEY>]
                                                проверить доступ к координатору и сохранить настройки;
@@ -78,10 +86,10 @@ $KAI_ADMIN_TOKEN, sec get <token_ref>, поле token в файле (устар�
 Коды выхода:
   0 сделано
   1 ответ есть, результата нет: ping без ответов, служба kai-agent не поднялась или не
-    остановилась, network lock не инициализирован
+    остановилась, network lock не инициализирован, сервис публикации недоступен
   2 ошибка инструмента, аргументов, настроек или токена
-  3 не найдено: узел, пир, политика, устройство, служба kai-agent
-  4 координатор не ответил в срок; читающие команды можно повторить, изменяющие — сначала
+  3 не найдено: узел, пир, политика, устройство, служба kai-agent, публикация
+  4 координатор или хаб не ответил в срок; читающие команды можно повторить, изменяющие — сначала
     сверить результат списком`
 
 func main() {
@@ -109,6 +117,10 @@ func run(args []string) int {
 	}
 
 	switch {
+	case name == "publish":
+		return cmdPublish(ctx, p, rest)
+	case name == "publish-hub" && len(rest) == 0 && jsonMode:
+		return servePublish(ctx, p, os.Stdin)
 	case name == "token" && sub == "create":
 		return cmdTokenCreate(ctx, p, rest[1:])
 	case name == "node" && sub == "list":
