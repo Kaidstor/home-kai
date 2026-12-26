@@ -26,38 +26,43 @@ func (a *Agent) startRouteRecovery(ctx context.Context) {
 			a.log.Warn("network notifications unavailable, using periodic checks", "error", err)
 		}
 	}()
-	go func() {
-		timer := time.NewTimer(5 * time.Second)
-		defer timer.Stop()
-		a.log.Info("hub route monitor active", "directHub", a.DirectHub)
-		var next time.Time
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-events:
-				if time.Now().Before(next) {
-					continue
-				}
-				timer.Reset(time.Second)
-				next = time.Now().Add(time.Second)
-			case <-timer.C:
-				next = time.Time{}
-				if hub, ok := a.recoveryHub(); ok {
-					check, cancel := context.WithTimeout(ctx, 25*time.Second)
-					action, err := repairRoute(check, hub, a.DirectHub, routeCommand)
-					cancel()
-					if err != nil && ctx.Err() == nil {
-						a.log.Warn("hub route recovery", "error", err)
-						next = time.Now().Add(30 * time.Second)
-					} else if action != "" {
-						a.log.Info("hub route recovered", "action", action, "endpoint", hub.Endpoint)
-					}
-				}
-				timer.Reset(time.Minute)
-			}
+	a.log.Info("hub route monitor active", "directHub", a.DirectHub)
+	var monitor routeMonitor
+	go scheduleRouteChecks(ctx, events, func() {
+		hub, ok := a.recoveryHub()
+		if !ok {
+			return
 		}
-	}()
+		check, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		action, err := monitor.repairRoute(check, hub, a.DirectHub, routeCommand)
+		if err != nil && ctx.Err() == nil {
+			a.log.Warn("hub route recovery", "error", err)
+		} else if action != "" {
+			a.log.Info("hub route recovered", "action", action, "endpoint", hub.Endpoint)
+		}
+	})
+}
+
+func scheduleRouteChecks(ctx context.Context, events <-chan struct{}, check func()) {
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	pending := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-events:
+			if !pending {
+				timer.Reset(time.Second)
+				pending = true
+			}
+		case <-timer.C:
+			pending = false
+			check()
+			timer.Reset(time.Minute)
+		}
+	}
 }
 
 func watchNetwork(ctx context.Context, events chan<- struct{}) error {
@@ -110,7 +115,7 @@ func (a *Agent) recoveryHub() (api.LocalPeer, bool) {
 }
 
 func routeCommand(ctx context.Context, name string, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	out, err := exec.CommandContext(ctx, name, args...).Output()
 	var exit *exec.ExitError
 	if name == "/sbin/ping" && errors.As(err, &exit) && exit.ExitCode() == 2 {
 		err = errNoReply
@@ -147,10 +152,11 @@ func readPath(ctx context.Context, run commandRunner, ip string) (hubPath, bool,
 	if p.iface == "" || fields["destination"] == "" {
 		return p, false, fmt.Errorf("incomplete route to %s", ip)
 	}
-	if fields["destination"] != ip || !strings.Contains(fields["flags"], "HOST") {
+	// Darwin may clone the default route into a transient, scoped host entry.
+	if fields["destination"] != ip || !strings.Contains(fields["flags"], "HOST") || strings.Contains(fields["flags"], "WASCLONED") {
 		return p, false, nil
 	}
-	if !physicalInterface.MatchString(p.iface) || !strings.Contains(fields["flags"], "STATIC") || !strings.Contains(fields["flags"], "GATEWAY") {
+	if strings.Contains(fields["flags"], "IFSCOPE") || !physicalInterface.MatchString(p.iface) || !strings.Contains(fields["flags"], "STATIC") || !strings.Contains(fields["flags"], "GATEWAY") {
 		return p, true, fmt.Errorf("preserving unmanaged host route on %s", p.iface)
 	}
 	// Only verbose RTM_GET includes the interface address retained across a DHCP change.
@@ -166,7 +172,12 @@ func readPath(ctx context.Context, run commandRunner, ip string) (hubPath, bool,
 	return p, true, nil
 }
 
-func repairRoute(ctx context.Context, hub api.LocalPeer, direct netip.Addr, run commandRunner) (string, error) {
+type routeMonitor struct {
+	// A locally valid path may still be unverified after every candidate timed out.
+	unverified hubPath
+}
+
+func (m *routeMonitor) repairRoute(ctx context.Context, hub api.LocalPeer, direct netip.Addr, run commandRunner) (string, error) {
 	endpoint, err := netip.ParseAddrPort(hub.Endpoint)
 	if err != nil || !direct.Is4() || direct != endpoint.Addr() {
 		return "", nil
@@ -180,6 +191,9 @@ func repairRoute(ctx context.Context, hub api.LocalPeer, direct netip.Addr, run 
 	if err != nil {
 		return "", err
 	}
+	if m.unverified != before {
+		m.unverified = hubPath{}
+	}
 	if !host && !strings.HasPrefix(before.iface, "utun") {
 		return "", nil
 	}
@@ -189,22 +203,26 @@ func repairRoute(ctx context.Context, hub api.LocalPeer, direct netip.Addr, run 
 	}
 	ipv4, _, _ := strings.Cut(out, "IPv6 network")
 	var candidates []hubPath
-	for _, m := range activeInterfaces.FindAllStringSubmatch(ipv4, -1) {
-		gw, source, ok := physicalGateway(ctx, m[1], run)
+	for _, match := range activeInterfaces.FindAllStringSubmatch(ipv4, -1) {
+		gw, source, ok := physicalGateway(ctx, match[1], run)
 		if !ok {
 			continue
 		}
-		p := hubPath{m[1], gw, source}
-		if p == before {
+		p := hubPath{match[1], gw, source}
+		if p == before && m.unverified != p {
 			return "", nil
 		}
-		candidates = append(candidates, p)
+		if p.iface == before.iface {
+			candidates = append([]hubPath{p}, candidates...)
+		} else {
+			candidates = append(candidates, p)
+		}
 	}
 	if len(candidates) == 0 {
 		return "", fmt.Errorf("no active physical gateway")
 	}
 	if !host {
-		_, err := run(ctx, "/sbin/ping", "-n", "-c", "2", "-W", "1000", "-t", "3", overlay.String())
+		_, err := run(ctx, "/sbin/ping", "-n", "-o", "-c", "2", "-W", "1000", "-t", "3", overlay.String())
 		if !errors.Is(err, errNoReply) {
 			return "", err
 		}
@@ -214,16 +232,20 @@ func repairRoute(ctx context.Context, hub api.LocalPeer, direct netip.Addr, run 
 		verb = "change"
 	}
 	for i, p := range candidates {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		if now, exists, e := readPath(ctx, run, ip); e != nil || now != before || exists != host {
 			return "", fmt.Errorf("hub route changed during diagnosis")
 		}
-		out, err = run(ctx, "/sbin/route", "-n", verb, "-host", ip, p.gateway, "-ifp", p.iface, "-ifa", p.source)
-		if err != nil {
-			return "", fmt.Errorf("%s route: %w: %s", verb, err, out)
+		if p != before {
+			if err := writeHubPath(ctx, run, verb, ip, p); err != nil {
+				return "", err
+			}
 		}
 		// A fresh WireGuard handshake may need a second attempt after five seconds.
 		probe, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_, err = run(probe, "/sbin/ping", "-n", "-c", "8", "-W", "1000", "-t", "9", overlay.String())
+		_, err = run(probe, "/sbin/ping", "-n", "-o", "-c", "8", "-W", "1000", "-t", "9", overlay.String())
 		cancel()
 		cleanup, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		current, exists, readErr := readPath(cleanup, run, ip)
@@ -233,16 +255,35 @@ func repairRoute(ctx context.Context, hub api.LocalPeer, direct netip.Addr, run 
 		}
 		if err == nil {
 			done()
+			m.unverified = hubPath{}
 			return verb, nil
 		}
 		if host {
 			// A previous lease is invalid. Never reinstall its stale source address.
-			done()
+			m.unverified = current
 			if i+1 < len(candidates) && ctx.Err() == nil {
+				done()
 				before = current
 				continue
 			}
-			return "", fmt.Errorf("refreshed source but hub did not respond: %w", err)
+			preferred := candidates[0]
+			if preferred != current {
+				gw, src, ok := physicalGateway(cleanup, preferred.iface, run)
+				if ok && gw == preferred.gateway && src == preferred.source {
+					now, exists, e := readPath(cleanup, run, ip)
+					if e != nil || !exists || now != current {
+						done()
+						return "", fmt.Errorf("route changed before restoring primary path")
+					}
+					if e = writeHubPath(cleanup, run, "change", ip, preferred); e != nil {
+						done()
+						return "", e
+					}
+					m.unverified = preferred
+				}
+			}
+			done()
+			return "", fmt.Errorf("no candidate reached the hub: %w", err)
 		}
 		_, err = run(cleanup, "/sbin/route", "-n", "delete", "-host", ip, p.gateway)
 		done()
@@ -251,6 +292,14 @@ func repairRoute(ctx context.Context, hub api.LocalPeer, direct netip.Addr, run 
 		}
 	}
 	return "", fmt.Errorf("hub unreachable, temporary route removed")
+}
+
+func writeHubPath(ctx context.Context, run commandRunner, verb, ip string, p hubPath) error {
+	_, err := run(ctx, "/sbin/route", "-n", verb, "-host", ip, p.gateway, "-ifp", p.iface, "-ifa", p.source)
+	if err != nil {
+		return fmt.Errorf("%s route: %w", verb, err)
+	}
+	return nil
 }
 
 func physicalGateway(ctx context.Context, iface string, run commandRunner) (string, string, bool) {
