@@ -72,6 +72,7 @@ func Enroll(ctx context.Context, coordinatorURL, fingerprint, token string, role
 var Version = "dev"
 
 type Agent struct {
+	DirectHub netip.Addr
 	st        *State
 	statePath string
 	client    *Client
@@ -171,6 +172,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	go a.serveLocalAPI(ctx)
 	go a.rekeyLoop(ctx)
 	if a.st.Role != api.RoleHub {
+		a.startRouteRecovery(ctx)
 		go a.probeLoop(ctx) // M3: hunt for direct paths to other spokes
 	}
 

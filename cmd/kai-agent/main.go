@@ -1,3 +1,5 @@
+//go:build !windows
+
 // kai-agent is the node daemon: it enrolls the machine into the kai overlay
 // and keeps the local WireGuard device in sync with the coordinator.
 //
@@ -47,7 +49,7 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   kai-agent up [--coordinator URL --token T --fingerprint FP] [--hub] [--listen-port N] [--state PATH]
-               [--advertise-routes CIDR,CIDR] [--no-hosts] [--rekey-days N]
+               [--advertise-routes CIDR,CIDR] [--no-hosts] [--rekey-days N] [--direct-hub IPv4]
   kai-agent status [--state PATH]
   kai-agent rekey [--state PATH]    # rotate the WG key now (agent must be stopped)
   kai-agent version`)
@@ -62,11 +64,20 @@ func cmdUp(args []string) {
 	hub := fs.Bool("hub", false, "enroll as the relay hub (first run only)")
 	listenPort := fs.Int("listen-port", 51820, "fixed WireGuard listen port (0 = ephemeral)")
 	statePath := fs.String("state", defaultStatePath, "agent state file")
+	directHub := fs.String("direct-hub", "", "macOS: allow recovery to create a direct route only for this hub IPv4 (default: refresh existing routes only)")
+	var directIP netip.Addr
 	advertiseRoutes := fs.String("advertise-routes", "",
 		"comma-separated subnets this node offers to route (subnet router), e.g. 192.168.1.0/24; empty string clears")
 	noHosts := fs.Bool("no-hosts", false, "do not manage the kai block in /etc/hosts")
 	rekeyDays := fs.Int("rekey-days", 0, "auto-rotate the WireGuard key when older than N days (0 = never)")
 	_ = fs.Parse(args)
+	if *directHub != "" {
+		ip, err := netip.ParseAddr(*directHub)
+		if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() {
+			fatal(fmt.Errorf("--direct-hub requires a unicast IPv4 address"))
+		}
+		directIP = ip
+	}
 	routesFlagSet, noHostsFlagSet, rekeyFlagSet := false, false, false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -126,6 +137,7 @@ func cmdUp(args []string) {
 	if err != nil {
 		fatal(err)
 	}
+	a.DirectHub = directIP
 	if err := a.Run(ctx); err != nil {
 		fatal(err)
 	}
