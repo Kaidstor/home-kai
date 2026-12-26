@@ -2,7 +2,7 @@ package agent
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
@@ -30,82 +30,81 @@ func TestRecoveryUsesWireGuardAddressForDNSHub(t *testing.T) {
 
 func TestHubRouteAfterDHCP(t *testing.T) {
 	hub := api.LocalPeer{Endpoint: "192.0.2.10:51820", OverlayIP: "100.87.0.1"}
+	const vpn = "destination: default\ninterface: utun7\nflags: <UP,STATIC>"
+	const physical = "destination: default\ninterface: en0\ngateway: 192.168.1.1\nflags: <UP,STATIC>"
+	const foreign = "destination: 192.0.2.10\ninterface: utun7\nflags: <UP,HOST,STATIC>"
+	path := func(iface, src string) string {
+		return fmt.Sprintf("destination: 192.0.2.10\ngateway: 192.168.1.1\ninterface: %s\nflags: <UP,GATEWAY,HOST,DONE,STATIC>\nsockaddrs: <DST,GATEWAY,IFP,IFA>\n 192.0.2.10 192.168.1.1 index: 14 %s:aa:bb %s", iface, iface, src)
+	}
+	good := path("en0", "192.168.1.145")
+	stale := path("en0", "192.168.1.54")
 	for _, tc := range []struct {
-		name, route     string
-		healthy, change bool
+		name, initial, pin             string
+		failure, concurrent, expectErr bool
+		writes                         string
 	}{
-		{"same gateway, new lease", "destination: 192.0.2.10\ngateway: 192.168.1.1\ninterface: en0\nflags: <UP,HOST,STATIC>", false, true},
-		{"VPN default", "destination: default\ninterface: utun7\nflags: <UP,STATIC>", false, false},
-		{"VPN host", "destination: 192.0.2.10\ninterface: utun7\nflags: <UP,HOST,STATIC>", false, false},
-		{"healthy", "", true, false},
+		{"same gateway new lease", stale, "192.0.2.10", false, false, false, "change:en0"},
+		{"other endpoint", stale, "192.0.2.11", false, false, false, ""},
+		{"system routing", stale, "", false, false, false, ""},
+		{"hub offline but matching", good, "192.0.2.10", true, false, false, ""},
+		{"physical default offline", physical, "192.0.2.10", true, false, false, ""},
+		{"explicit VPN host", foreign, "192.0.2.10", true, false, true, ""},
+		{"no IFA", strings.Split(stale, "sockaddrs")[0], "192.0.2.10", false, false, true, ""},
+		{"working VPN", vpn, "192.0.2.10", false, false, false, ""},
+		{"temporary exception rollback", vpn, "192.0.2.10", true, false, true, "add:en0 delete add:en5 delete"},
+		{"route replaced by VPN before rollback", vpn, "192.0.2.10", true, true, true, "add:en0"},
+		{"second interface after dock failed", stale, "192.0.2.10", true, false, false, "change:en0 change:en5"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			changed := false
-			err := repairRoute(context.Background(), hub, netip.Addr{}, func(_ context.Context, name string, args ...string) (string, error) {
-				if name == "/sbin/ping" {
-					if tc.healthy || changed {
-						return "", nil
-					}
-					return "", errors.New("timeout")
-				}
-				if tc.healthy {
-					t.Fatal("healthy tunnel should not touch routing")
-				}
+			current := tc.initial
+			var writes []string
+			pin, _ := netip.ParseAddr(tc.pin)
+			run := func(_ context.Context, name string, args ...string) (string, error) {
 				cmd := name + " " + strings.Join(args, " ")
 				switch cmd {
-				case "/sbin/route -n get 192.0.2.10":
-					return tc.route, nil
+				case "/sbin/route -n -v get 192.0.2.10":
+					return current, nil
+				case "/usr/sbin/scutil --nwi":
+					return "IPv4 network\n utun7 : flags\n en0 : flags\n en5 : flags\nIPv6 network\n en2 : flags", nil
 				case "/sbin/route -n get -ifscope en0 default":
 					return "interface: en0\ngateway: 192.168.1.1", nil
+				case "/sbin/route -n get -ifscope en5 default":
+					return "interface: en5\ngateway: 192.168.1.1", nil
 				case "/usr/sbin/ipconfig getifaddr en0":
 					return "192.168.1.145", nil
-				case "/sbin/route -n change -host 192.0.2.10 192.168.1.1 -ifa 192.168.1.145":
-					changed = true
-					return "", nil
-				default:
-					t.Fatalf("unexpected command %s", cmd)
+				case "/usr/sbin/ipconfig getifaddr en5":
+					return "192.168.1.200", nil
+				case "/sbin/route -n delete -host 192.0.2.10 192.168.1.1":
+					current = tc.initial
+					writes = append(writes, "delete")
 					return "", nil
 				}
-			})
-			if err != nil || changed != tc.change {
-				t.Fatalf("changed=%v err=%v", changed, err)
-			}
-		})
-	}
-}
-
-func TestMissingRouteWithPinnedHub(t *testing.T) {
-	hub := api.LocalPeer{Endpoint: "192.0.2.10:51820", OverlayIP: "100.87.0.1"}
-	for _, pin := range []string{"192.0.2.10", "192.0.2.11"} {
-		t.Run(pin, func(t *testing.T) {
-			added := false
-			run := func(_ context.Context, name string, args ...string) (string, error) {
-				switch name + " " + strings.Join(args, " ") {
-				case "/sbin/ping -n -c 2 -W 1000 100.87.0.1":
-					if added {
-						return "", nil
+				if name == "/sbin/ping" {
+					if tc.concurrent && len(writes) > 0 {
+						current = foreign
 					}
-					return "", errors.New("timeout")
-				case "/sbin/route -n get 192.0.2.10":
-					return "destination: default\ninterface: utun7\nflags: <UP,STATIC>", nil
-				case "/usr/sbin/scutil --nwi":
-					return "IPv4 network interface information\n utun7 : flags\n en1 : flags\n en0 : flags\nIPv6 network interface information\n en2 : flags", nil
-				case "/sbin/route -n get -ifscope en1 default":
-					return "", errors.New("offline")
-				case "/sbin/route -n get -ifscope en0 default":
-					return "interface: en0\ngateway: 192.168.1.1", nil
-				case "/usr/sbin/ipconfig getifaddr en0":
-					return "192.168.1.133", nil
-				case "/sbin/route -n add -host 192.0.2.10 192.168.1.1 -ifa 192.168.1.133":
-					added = true
-					return "", nil
-				default:
-					t.Fatalf("unexpected %s %v", name, args)
+					if tc.failure && !(tc.initial == stale && current == path("en5", "192.168.1.200")) {
+						return "", errNoReply
+					}
 					return "", nil
 				}
+				if name == "/sbin/route" && len(args) == 9 && (args[1] == "add" || args[1] == "change") {
+					if args[2] != "-host" || args[3] != "192.0.2.10" || args[4] != "192.168.1.1" || args[5] != "-ifp" || args[7] != "-ifa" {
+						t.Fatal(cmd)
+					}
+					current = path(args[6], args[8])
+					if current != good && current != path("en5", "192.168.1.200") {
+						t.Fatal(cmd)
+					}
+					writes = append(writes, args[1]+":"+args[6])
+					return "", nil
+				}
+				t.Fatalf("unexpected command %s", cmd)
+				return "", nil
 			}
-			if err := repairRoute(context.Background(), hub, netip.MustParseAddr(pin), run); err != nil || added != (pin == "192.0.2.10") {
-				t.Fatalf("added=%v err=%v", added, err)
+			_, err := repairRoute(context.Background(), hub, pin, run)
+			if (err != nil) != tc.expectErr || strings.Join(writes, " ") != tc.writes {
+				t.Fatalf("writes=%v err=%v", writes, err)
 			}
 		})
 	}

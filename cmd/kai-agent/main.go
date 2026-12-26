@@ -64,7 +64,7 @@ func cmdUp(args []string) {
 	hub := fs.Bool("hub", false, "enroll as the relay hub (first run only)")
 	listenPort := fs.Int("listen-port", 51820, "fixed WireGuard listen port (0 = ephemeral)")
 	statePath := fs.String("state", defaultStatePath, "agent state file")
-	directHub := fs.String("direct-hub", "", "macOS: allow recovery to create a direct route only for this hub IPv4 (default: refresh existing routes only)")
+	directHub := fs.String("direct-hub", "", "macOS: manage a direct route for this hub IPv4 (default: use system routes)")
 	var directIP netip.Addr
 	advertiseRoutes := fs.String("advertise-routes", "",
 		"comma-separated subnets this node offers to route (subnet router), e.g. 192.168.1.0/24; empty string clears")
