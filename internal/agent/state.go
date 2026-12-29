@@ -12,7 +12,7 @@ import (
 
 // State is the agent's persisted identity plus the last applied netmap; the
 // cache lets the data plane come up after reboot even if the coordinator is
-// unreachable. Contains the WG private key and auth secret → written 0600.
+// unreachable. Contains the private device identity and auth secret → written 0600.
 type State struct {
 	CertDir        string       `json:"cert_dir,omitempty"`
 	CertReload     string       `json:"cert_reload,omitempty"`

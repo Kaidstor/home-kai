@@ -35,7 +35,18 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
 		return
 	}
-	isIP := req.KKTunPublicKey != ""
+	if req.Role == "" {
+		req.Role = api.RoleNode
+	}
+	if req.Transport == "" && s.gateway != nil && req.Role == api.RoleNode {
+		writeErr(w, http.StatusUpgradeRequired, "update kai-agent to enroll with KKTun IP; existing WireGuard registrations remain valid")
+		return
+	}
+	isIP := req.Transport == "kktun"
+	if !isIP && (req.KKTunPublicKey != "" || req.Transport != "" && req.Transport != "wireguard") {
+		writeErr(w, http.StatusBadRequest, "invalid transport")
+		return
+	}
 	if isIP {
 		key, err := base64.StdEncoding.DecodeString(req.KKTunPublicKey)
 		if err != nil || len(key) != ed25519.PublicKeySize || base64.StdEncoding.EncodeToString(key) != req.KKTunPublicKey || req.Role != api.RoleNode || req.WGPublicKey != "" || req.WGListenPort != 0 {
@@ -50,9 +61,6 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	} else if _, err := wgkeys.ParsePublic(req.WGPublicKey); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad wg_public_key")
 		return
-	}
-	if req.Role == "" {
-		req.Role = api.RoleNode
 	}
 	if req.Role != api.RoleNode && req.Role != api.RoleHub {
 		writeErr(w, http.StatusBadRequest, "role must be node or hub")

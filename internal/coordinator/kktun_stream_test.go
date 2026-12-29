@@ -18,6 +18,7 @@ import (
 	"github.com/kaidstor/home-kai/internal/api"
 	"github.com/kaidstor/home-kai/internal/apiclient"
 	"github.com/kaidstor/home-kai/internal/kktun"
+	"github.com/kaidstor/home-kai/internal/wgkeys"
 )
 
 func TestKKTunSignedStream(t *testing.T) {
@@ -45,9 +46,17 @@ func TestKKTunSignedStream(t *testing.T) {
 	defer srv.Close()
 	fp := sha256.Sum256(srv.Certificate().Raw)
 	token := createToken(t, ts)
+	legacy, err := wgkeys.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := api.EnrollRequest{Hostname: "client", Role: api.RoleNode, WGPublicKey: legacy.Public.String()}
+	if code := call(t, ts, "POST", "/v1/enroll", token, old, nil); code != 426 {
+		t.Fatalf("old agent silently joined over WireGuard: %d", code)
+	}
 	key, identity, _ := ed25519.GenerateKey(nil)
 	var resp api.EnrollResponse
-	req := api.EnrollRequest{Hostname: "client", Role: api.RoleNode, KKTunPublicKey: base64.StdEncoding.EncodeToString(key)}
+	req := api.EnrollRequest{Transport: "kktun", Hostname: "client", Role: api.RoleNode, KKTunPublicKey: base64.StdEncoding.EncodeToString(key)}
 	if code := call(t, ts, "POST", "/v1/enroll", token, req, &resp); code != 200 || resp.OverlayIP != "100.87.0.130" {
 		t.Fatalf("enrollment: %d %s", code, resp.OverlayIP)
 	}

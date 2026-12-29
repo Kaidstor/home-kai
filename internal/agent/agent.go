@@ -33,7 +33,7 @@ func Enroll(ctx context.Context, coordinatorURL, fingerprint, token string, role
 		return nil, err
 	}
 	hostname, _ := os.Hostname()
-	req := api.EnrollRequest{Hostname: hostname, OS: runtime.GOOS, Arch: runtime.GOARCH, Role: role, AgentVersion: Version}
+	req := api.EnrollRequest{Transport: transport, Hostname: hostname, OS: runtime.GOOS, Arch: runtime.GOARCH, Role: role, AgentVersion: Version}
 	var priv string
 	var seed []byte
 	switch transport {
@@ -66,7 +66,8 @@ func Enroll(ctx context.Context, coordinatorURL, fingerprint, token string, role
 		return nil, fmt.Errorf("coordinator did not confirm %s", transport)
 	}
 	st := &State{
-		Transport: transport, KKTunSeed: seed,
+		Transport:      transport,
+		KKTunSeed:      seed,
 		CoordinatorURL: coordinatorURL,
 		Fingerprint:    fingerprint,
 		NodeID:         resp.NodeID,

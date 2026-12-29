@@ -28,6 +28,7 @@ const LocalSocketPath = "/var/run/kai-agent.sock"
 // EnrollRequest is sent by an agent once, authenticated by a one-time enroll
 // token. The WireGuard private key never leaves the node.
 type EnrollRequest struct {
+	Transport      string   `json:"transport,omitempty"`
 	KKTunPublicKey string   `json:"kktun_public_key,omitempty"`
 	Hostname       string   `json:"hostname"`
 	OS             string   `json:"os"`
