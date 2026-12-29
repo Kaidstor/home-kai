@@ -1,7 +1,7 @@
 //go:build !windows
 
 // kai-agent is the node daemon: it enrolls the machine into the kai overlay
-// and keeps the local WireGuard device in sync with the coordinator.
+// and runs the enrolled transport.
 //
 //	sudo kai-agent up --coordinator https://... --token ... --fingerprint ...
 //	sudo kai-agent up                # already enrolled: state file is enough
@@ -14,12 +14,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/kaidstor/home-kai/internal/agent"
@@ -49,7 +51,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
-  kai-agent up [--coordinator URL --token T --fingerprint FP] [--hub] [--listen-port N] [--state PATH]
+  kai-agent up [--coordinator URL (--token T | --token-stdin) --fingerprint FP] [--hub] [--transport kktun|wireguard] [--listen-port N] [--state PATH]
                [--advertise-routes CIDR,CIDR] [--no-hosts] [--rekey-days N] [--direct-hub IPv4]
                [--cert-dir PATH] [--cert-reload EXECUTABLE] [--cert-names DNS,DNS]
   kai-agent status [--state PATH]
@@ -61,8 +63,10 @@ func usage() {
 func cmdUp(args []string) {
 	fs := flag.NewFlagSet("up", flag.ExitOnError)
 	coordinatorURL := fs.String("coordinator", "", "coordinator URL (first run only)")
+	tokenStdin := fs.Bool("token-stdin", false, "read one-time enrollment token from stdin")
 	token := fs.String("token", "", "one-time enroll token (first run only)")
 	fingerprint := fs.String("fingerprint", "", "coordinator TLS cert sha256 (first run only)")
+	transport := fs.String("transport", "", "first enrollment only (default: kktun for nodes, wireguard for hub)")
 	hub := fs.Bool("hub", false, "enroll as the relay hub (first run only)")
 	listenPort := fs.Int("listen-port", 51820, "fixed WireGuard listen port (0 = ephemeral)")
 	statePath := fs.String("state", defaultStatePath, "agent state file")
@@ -101,13 +105,31 @@ func cmdUp(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	wgOptions := *advertiseRoutes != "" || *rekeyDays != 0 || *directHub != ""
 	st, err := agent.LoadState(*statePath)
 	switch {
 	case err == nil:
-		if *coordinatorURL != "" || *token != "" {
+		existing := st.Transport
+		if existing == "" {
+			existing = "wireguard"
+		}
+		if *transport != "" && *transport != existing {
+			fatal(fmt.Errorf("already enrolled with %s", existing))
+		}
+		if *coordinatorURL != "" || *token != "" || *tokenStdin {
 			log.Warn("already enrolled — ignoring --coordinator/--token", "state", *statePath)
 		}
 	case errors.Is(err, os.ErrNotExist):
+		if *tokenStdin {
+			if *token != "" {
+				fatal(fmt.Errorf("use only one token source"))
+			}
+			b, err := io.ReadAll(io.LimitReader(os.Stdin, 4097))
+			if err != nil || len(b) > 4096 {
+				fatal(fmt.Errorf("invalid token input"))
+			}
+			*token = strings.TrimSpace(string(b))
+		}
 		if *coordinatorURL == "" || *token == "" || *fingerprint == "" {
 			fatal(fmt.Errorf("not enrolled: --coordinator, --token and --fingerprint are required (see `home-kai token create`)"))
 		}
@@ -115,15 +137,27 @@ func cmdUp(args []string) {
 		if *hub {
 			role = api.RoleHub
 		}
-		st, err = agent.Enroll(ctx, *coordinatorURL, *fingerprint, *token, role, *listenPort, *statePath)
+		if *transport == "" {
+			*transport = "kktun"
+			if *hub {
+				*transport = "wireguard"
+			}
+		}
+		if *transport == "kktun" && wgOptions {
+			fatal(fmt.Errorf("subnet router, rekey and direct hub flags require --transport wireguard"))
+		}
+		st, err = agent.Enroll(ctx, *coordinatorURL, *fingerprint, *token, role, *listenPort, *statePath, *transport)
 		if err != nil {
 			fatal(fmt.Errorf("enroll: %w", err))
 		}
-		log.Info("enrolled", "node_id", st.NodeID, "ip", st.OverlayIP, "role", role)
+		log.Info("enrolled", "node_id", st.NodeID, "ip", st.OverlayIP, "role", role, "transport", st.Transport)
 	default:
 		fatal(err)
 	}
 
+	if st.Transport == "kktun" && wgOptions {
+		fatal(fmt.Errorf("WireGuard options incompatible with KKTun"))
+	}
 	// Behaviour flags may change on any restart, not only at enroll.
 	if routesFlagSet || noHostsFlagSet || rekeyFlagSet || certFlagSet {
 		if certFlagSet {
@@ -178,7 +212,11 @@ func cmdStatus(args []string) {
 	if err != nil {
 		fatal(err)
 	}
-	out := map[string]any{
+	transport := st.Transport
+	if transport == "" {
+		transport = "wireguard"
+	}
+	out := map[string]any{"transport": transport,
 		"node_id":     st.NodeID,
 		"role":        st.Role,
 		"overlay_ip":  st.OverlayIP,

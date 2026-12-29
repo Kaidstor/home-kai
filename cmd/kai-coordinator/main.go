@@ -28,6 +28,10 @@ import (
 )
 
 type fileConfig struct {
+	KKTun struct {
+		Pool    string `toml:"pool"`
+		LockPin string `toml:"lock_pin"`
+	} `toml:"kktun"`
 	ACME struct {
 		Enabled      bool                `toml:"enabled"`
 		DirectoryURL string              `toml:"directory_url"`
@@ -174,6 +178,17 @@ func main() {
 			fatal(err)
 		}
 	}
+	clientAuth := tls.NoClientCert
+	if cfg.KKTun.Pool != "" {
+		pool, err := netip.ParsePrefix(cfg.KKTun.Pool)
+		if err != nil {
+			fatal(err)
+		}
+		if err = srv.EnableKKTun(pool, cfg.KKTun.LockPin); err != nil {
+			fatal(err)
+		}
+		clientAuth = tls.RequestClientCert
+	}
 	handler := srv.Handler()
 
 	// Devices enrolled before DNS was configured get their names on start.
@@ -211,7 +226,7 @@ func main() {
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           handler,
-		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+		TLSConfig:         &tls.Config{ClientAuth: clientAuth, Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      writeTimeout,

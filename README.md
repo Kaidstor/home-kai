@@ -1,6 +1,6 @@
 # home-kai
 
-Свой аналог Tailscale для homelab: доступ ко всем своим машинам по приватной оверлей-сети, **не открывая ни одного входящего порта** на них. Data plane — WireGuard, control plane — свой, на Go.
+Свой аналог Tailscale для homelab: доступ ко всем своим машинам по приватной оверлей-сети, **не открывая ни одного входящего порта** на них. Новые управляемые узлы Linux и macOS используют [KKTun IP](docs/kktun.md). Для действующих узлов и статических профилей сохраняется WireGuard.
 
 Zero-dependency: три статических Go-бинаря, состояние в SQLite, никаких внешних сервисов. Свой координатор вместо Headscale/NetBird — цель была написать своё и получить рабочий инструмент для homelab. Pet-проект, лицензия [MIT](LICENSE).
 
@@ -14,7 +14,7 @@ Zero-dependency: три статических Go-бинаря, состояни
 | Бинарь | Где живёт | Что делает |
 |---|---|---|
 | `kai-coordinator` | VPS, TCP 8443 | enrollment по одноразовым токенам, раздача netmap (HTTP long-poll), admin API, **web UI на `/ui`**, `/metrics`, DNS-имена устройств |
-| `kai-agent` | каждый узел (Linux/macOS, root) | WireGuard-интерфейс, синхронизация пиров, p2p-prober, subnet router, /etc/hosts-имена, funnel-форвардеры (на хабе), кэш netmap |
+| `kai-agent` | каждый узел (Linux/macOS, root) | KKTun IP или WireGuard, синхронизация пиров, p2p-prober, subnet router, /etc/hosts-имена, funnel-форвардеры (на хабе), кэш netmap |
 | `kai-agent.exe` | [Windows с установленным WireGuard](deploy/windows/README.md) | Диагностика туннеля и постоянного маршрута без изменения сети |
 | `home-kai` | админская машина | токены, узлы/маршруты, static peers с QR, публикации, `status`/`ping`, network lock |
 

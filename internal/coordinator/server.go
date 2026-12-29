@@ -22,6 +22,7 @@ import (
 	"github.com/kaidstor/home-kai/internal/api"
 	"github.com/kaidstor/home-kai/internal/coordinator/dns"
 	"github.com/kaidstor/home-kai/internal/coordinator/store"
+	"github.com/kaidstor/home-kai/internal/kktun"
 )
 
 //go:embed webui/index.html
@@ -65,11 +66,12 @@ type Config struct {
 }
 
 type Server struct {
+	gateway      *ipGateway
 	certificates *CertificateService
-	cfg   Config
-	store *store.Store
-	dns   dns.Provider
-	log   *slog.Logger
+	cfg          Config
+	store        *store.Store
+	dns          dns.Provider
+	log          *slog.Logger
 
 	mu     sync.Mutex
 	wakeCh chan struct{} // closed and replaced on every netmap bump
@@ -155,7 +157,7 @@ func (s *Server) staticPeerOr404(w http.ResponseWriter, r *http.Request) (store.
 
 func toAPINode(n store.Node, now time.Time) api.NodeInfo {
 	return api.NodeInfo{
-		NodeID: n.ID, Hostname: n.Name, Role: api.NodeRole(n.Role), OS: n.OS,
+		Transport: n.Transport(), NodeID: n.ID, Hostname: n.Name, Role: api.NodeRole(n.Role), OS: n.OS,
 		OverlayIP: n.OverlayIP, DNSName: n.DNSName, CreatedAt: n.CreatedAt, LastSeen: n.LastSeen,
 		Online:           now.Sub(n.LastSeen) < onlineWindow,
 		RoutesAdvertised: n.RoutesAdvertised, RoutesEnabled: n.RoutesEnabled,
@@ -214,7 +216,14 @@ func (s *Server) Handler() http.Handler {
 	})
 	// Every request body is small JSON; cap it so the public listener cannot
 	// be fed unbounded bodies (the login endpoint is unauthenticated).
-	return http.MaxBytesHandler(mux, maxRequestBody)
+	apiHandler := http.MaxBytesHandler(mux, maxRequestBody)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.gateway != nil && r.Method == http.MethodConnect && r.Host == kktun.Authority {
+			s.withNode(s.handleIP)(w, r)
+			return
+		}
+		apiHandler.ServeHTTP(w, r)
+	})
 }
 
 // maxRequestBody bounds any request body: the largest legitimate payload is

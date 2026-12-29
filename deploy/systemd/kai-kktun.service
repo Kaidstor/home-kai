@@ -1,0 +1,11 @@
+[Unit]
+Description=HomeKai KKTun IPv4 interface
+Before=kai-coordinator.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/ip tuntap add dev kaikt0 mode tun user kai
+ExecStart=/usr/sbin/ip addr add 100.87.0.129/25 dev kaikt0
+ExecStart=/usr/sbin/ip link set dev kaikt0 mtu 1420 up
+ExecStop=/usr/sbin/ip tuntap del dev kaikt0 mode tun

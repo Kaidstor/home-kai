@@ -78,9 +78,12 @@ func BuildNetmap(self store.Node, nodes []store.Node, statics []store.StaticPeer
 		Hosts: buildHosts(nodes, statics),
 	}
 
+	if self.IsKKTun() {
+		return nm, nil
+	}
 	if self.Role == string(api.RoleHub) {
 		for _, n := range nodes {
-			if n.ID == self.ID {
+			if n.ID == self.ID || n.IsKKTun() {
 				continue
 			}
 			// Enabled subnet routes ride on the advertising node's peer entry:
@@ -150,7 +153,7 @@ func BuildNetmap(self store.Node, nodes []store.Node, statics []store.StaticPeer
 	})
 	// Other spokes: direct-path candidates for the prober.
 	for _, n := range nodes {
-		if n.ID == self.ID || n.Role == string(api.RoleHub) {
+		if n.IsKKTun() || n.ID == self.ID || n.Role == string(api.RoleHub) {
 			continue
 		}
 		nm.Peers = append(nm.Peers, api.Peer{

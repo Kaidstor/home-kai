@@ -80,6 +80,9 @@ func (a *Agent) lockEnabled() bool { return a.st.LockPublicKey != "" }
 // RotateStateKey is the offline path (`kai-agent rekey`, daemon stopped):
 // registers a fresh key with the coordinator and rewrites the state file.
 func RotateStateKey(ctx context.Context, st *State, statePath string) error {
+	if st.Transport == "kktun" {
+		return fmt.Errorf("KKTun has no WireGuard key")
+	}
 	c, err := NewClient(st.CoordinatorURL, st.Fingerprint, st.AuthSecret)
 	if err != nil {
 		return err

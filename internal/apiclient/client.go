@@ -22,9 +22,10 @@ import (
 )
 
 type Client struct {
-	baseURL string
-	bearer  string
-	http    *http.Client
+	baseURL   string
+	bearer    string
+	http      *http.Client
+	tlsConfig *tls.Config
 }
 
 // New builds a client talking to an https coordinator whose certificate
@@ -62,8 +63,9 @@ func New(baseURL, fingerprint, bearer string) (*Client, error) {
 		},
 	}
 	return &Client{
-		baseURL: baseURL,
-		bearer:  bearer,
+		baseURL:   baseURL,
+		tlsConfig: tlsCfg,
+		bearer:    bearer,
 		http: &http.Client{
 			Transport: &http.Transport{TLSClientConfig: tlsCfg},
 			// Above the coordinator's 55s long-poll hold.

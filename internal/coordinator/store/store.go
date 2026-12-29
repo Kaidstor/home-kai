@@ -150,6 +150,16 @@ func (s *Store) execOne(query string, args ...any) error {
 	return nil
 }
 
+// The tagged binding is signed verbatim by existing network-lock clients.
+// ':' cannot occur in a base64 WireGuard key.
+func (n Node) IsKKTun() bool { return strings.HasPrefix(n.WGPubKey, "kktun:") }
+func (n Node) Transport() string {
+	if n.IsKKTun() {
+		return "kktun"
+	}
+	return "wireguard"
+}
+
 type Node struct {
 	ID             string
 	Name           string

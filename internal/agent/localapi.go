@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kaidstor/home-kai/internal/agent/wgdev"
 	"github.com/kaidstor/home-kai/internal/api"
 )
 
@@ -55,9 +56,16 @@ func (a *Agent) serveLocalAPI(ctx context.Context) {
 }
 
 func (a *Agent) localStatus() (api.LocalStatus, error) {
-	statuses, err := a.dev.Peers()
-	if err != nil {
-		return api.LocalStatus{}, err
+	var statuses []wgdev.PeerStatus
+	transport := "wireguard"
+	if a.st.Transport == "kktun" {
+		transport = "kktun"
+	} else {
+		var err error
+		statuses, err = a.dev.Peers()
+		if err != nil {
+			return api.LocalStatus{}, err
+		}
 	}
 	type live struct {
 		endpoint  string
@@ -70,7 +78,7 @@ func (a *Agent) localStatus() (api.LocalStatus, error) {
 	}
 
 	hostname, _ := os.Hostname()
-	out := api.LocalStatus{
+	out := api.LocalStatus{Transport: transport, Connected: a.connected.Load(),
 		NodeID:         a.st.NodeID,
 		Hostname:       hostname,
 		Role:           a.st.Role,

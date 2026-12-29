@@ -45,7 +45,21 @@ func (s *Server) allocateIP() (netip.Addr, error) {
 		return netip.Addr{}, err
 	}
 	used[HubIP(s.cfg.OverlayCIDR).String()] = true
+	if g := s.gateway; g != nil {
+		for ip := g.pool.Addr(); g.pool.Contains(ip); ip = ip.Next() {
+			used[ip.String()] = true
+		}
+	}
 	return AllocateIP(s.cfg.OverlayCIDR, used)
+}
+
+func (s *Server) allocateKKTunIP() (netip.Addr, error) {
+	used, err := s.store.AllocatedIPs()
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	used[HubIP(s.gateway.pool).String()] = true
+	return AllocateIP(s.gateway.pool, used)
 }
 
 // HubIP is the fixed address of the relay hub inside the overlay.

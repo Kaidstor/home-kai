@@ -1,6 +1,8 @@
 package coordinator
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,7 +35,19 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
 		return
 	}
-	if _, err := wgkeys.ParsePublic(req.WGPublicKey); err != nil {
+	isIP := req.KKTunPublicKey != ""
+	if isIP {
+		key, err := base64.StdEncoding.DecodeString(req.KKTunPublicKey)
+		if err != nil || len(key) != ed25519.PublicKeySize || base64.StdEncoding.EncodeToString(key) != req.KKTunPublicKey || req.Role != api.RoleNode || req.WGPublicKey != "" || req.WGListenPort != 0 {
+			writeErr(w, 400, "invalid KKTun enrollment")
+			return
+		}
+		if s.gateway == nil || !s.ipModeAllowed() {
+			writeErr(w, 503, "KKTun IP unavailable")
+			return
+		}
+		req.WGPublicKey = "kktun:" + req.KKTunPublicKey
+	} else if _, err := wgkeys.ParsePublic(req.WGPublicKey); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad wg_public_key")
 		return
 	}
@@ -70,7 +84,11 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		}
 		overlayIP = HubIP(s.cfg.OverlayCIDR)
 	} else {
-		overlayIP, err = s.allocateIP()
+		if isIP {
+			overlayIP, err = s.allocateKKTunIP()
+		} else {
+			overlayIP, err = s.allocateIP()
+		}
 		if err != nil {
 			s.errInternal(w, err)
 			return
@@ -124,7 +142,7 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, api.EnrollResponse{
-		NodeID: node.ID, AuthSecret: authSecret,
+		Transport: node.Transport(), NodeID: node.ID, AuthSecret: authSecret,
 		OverlayIP: node.OverlayIP, OverlayCIDR: s.cfg.OverlayCIDR.String(),
 		DNSName: dnsName, MTU: s.cfg.MTU, NetmapVersion: version,
 	})
@@ -318,6 +336,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, node store
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
 		return
 	}
+	if node.IsKKTun() {
+		if len(rep.AdvertisedRoutes)+len(rep.EndpointsLocal)+len(rep.PeersObserved) > 0 {
+			writeErr(w, 400, "KKTun does not advertise routes or WG endpoints")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	now := time.Now()
 	needBump := false
 
@@ -392,6 +418,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, node store
 }
 
 func (s *Server) handleRekey(w http.ResponseWriter, r *http.Request, node store.Node) {
+	if node.IsKKTun() {
+		writeErr(w, 400, "not a WireGuard node")
+		return
+	}
 	var req api.RekeyRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())

@@ -1,11 +1,10 @@
-// Package agent implements the kai node daemon: enroll once, then keep the
-// local WireGuard device in sync with the coordinator's netmap. The data
-// plane is independent of the coordinator: the last netmap is cached in the
-// state file and re-applied on start, so tunnels survive coordinator outages.
+// Package agent implements HomeKai's KKTun IP and WireGuard node daemon.
 package agent
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -13,6 +12,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kaidstor/home-kai/internal/agent/wgdev"
@@ -27,39 +27,56 @@ const (
 
 // Enroll registers this machine with the coordinator and writes the state
 // file. Called by `kai-agent up` on first run.
-func Enroll(ctx context.Context, coordinatorURL, fingerprint, token string, role api.NodeRole, listenPort int, statePath string) (*State, error) {
+func Enroll(ctx context.Context, coordinatorURL, fingerprint, token string, role api.NodeRole, listenPort int, statePath, transport string) (*State, error) {
 	c, err := NewClient(coordinatorURL, fingerprint, token)
 	if err != nil {
 		return nil, err
 	}
-	pair, err := wgkeys.Generate()
+	hostname, _ := os.Hostname()
+	req := api.EnrollRequest{Hostname: hostname, OS: runtime.GOOS, Arch: runtime.GOARCH, Role: role, AgentVersion: Version}
+	var priv string
+	var seed []byte
+	switch transport {
+	case "kktun":
+		if role != api.RoleNode {
+			return nil, fmt.Errorf("KKTun requires a spoke")
+		}
+		pub, key, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			return nil, err
+		}
+		seed = key.Seed()
+		req.KKTunPublicKey = base64.StdEncoding.EncodeToString(pub)
+	case "wireguard":
+		pair, err := wgkeys.Generate()
+		if err != nil {
+			return nil, err
+		}
+		req.WGPublicKey = pair.Public.String()
+		req.WGListenPort = listenPort
+		priv = pair.Private.String()
+	default:
+		return nil, fmt.Errorf("unknown transport %q", transport)
+	}
+	resp, err := c.Enroll(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	hostname, _ := os.Hostname()
-	resp, err := c.Enroll(ctx, api.EnrollRequest{
-		Hostname:     hostname,
-		OS:           runtime.GOOS,
-		Arch:         runtime.GOARCH,
-		Role:         role,
-		WGPublicKey:  pair.Public.String(),
-		WGListenPort: listenPort,
-		AgentVersion: Version,
-	})
-	if err != nil {
-		return nil, err
+	if resp.Transport != transport && !(transport == "wireguard" && resp.Transport == "") {
+		return nil, fmt.Errorf("coordinator did not confirm %s", transport)
 	}
 	st := &State{
+		Transport: transport, KKTunSeed: seed,
 		CoordinatorURL: coordinatorURL,
 		Fingerprint:    fingerprint,
 		NodeID:         resp.NodeID,
 		AuthSecret:     resp.AuthSecret,
-		WGPrivateKey:   pair.Private.String(),
+		WGPrivateKey:   priv,
 		Role:           role,
 		OverlayIP:      resp.OverlayIP,
 		OverlayCIDR:    resp.OverlayCIDR,
 		MTU:            resp.MTU,
-		ListenPort:     listenPort,
+		ListenPort:     req.WGListenPort,
 		KeyCreatedAt:   time.Now(),
 	}
 	if err := st.Save(statePath); err != nil {
@@ -72,6 +89,7 @@ func Enroll(ctx context.Context, coordinatorURL, fingerprint, token string, role
 var Version = "dev"
 
 type Agent struct {
+	connected atomic.Bool
 	DirectHub netip.Addr
 	st        *State
 	statePath string
@@ -120,6 +138,13 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.overlay, err = netip.ParsePrefix(a.st.OverlayCIDR)
 	if err != nil {
 		return fmt.Errorf("bad overlay cidr in state: %w", err)
+	}
+	switch a.st.Transport {
+	case "kktun":
+		return a.runKKTun(ctx, addr)
+	case "", "wireguard":
+	default:
+		return fmt.Errorf("unknown transport %q", a.st.Transport)
 	}
 	priv, err := wgkeys.ParsePrivate(a.st.WGPrivateKey)
 	if err != nil {
@@ -259,6 +284,12 @@ func (a *Agent) applyNetmap(nm *api.Netmap) error {
 	}
 	a.mu.Lock()
 	a.nm = nm
+	if a.st.Transport == "kktun" {
+		a.mu.Unlock()
+		a.syncHosts(nm.Hosts)
+		a.st.Netmap = nm
+		return a.st.Save(a.statePath)
+	}
 	a.syncProbes(nm)
 	peers, subnetRoutes, err := a.composePeers(nm, a.overlay)
 	a.mu.Unlock()

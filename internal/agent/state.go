@@ -21,7 +21,9 @@ type State struct {
 	Fingerprint    string       `json:"fingerprint"`
 	NodeID         string       `json:"node_id"`
 	AuthSecret     string       `json:"auth_secret"`
-	WGPrivateKey   string       `json:"wg_private_key"`
+	Transport      string       `json:"transport,omitempty"`
+	KKTunSeed      []byte       `json:"kktun_seed,omitempty"`
+	WGPrivateKey   string       `json:"wg_private_key,omitempty"`
 	Role           api.NodeRole `json:"role"`
 	OverlayIP      string       `json:"overlay_ip"`
 	OverlayCIDR    string       `json:"overlay_cidr"`

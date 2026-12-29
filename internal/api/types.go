@@ -28,16 +28,18 @@ const LocalSocketPath = "/var/run/kai-agent.sock"
 // EnrollRequest is sent by an agent once, authenticated by a one-time enroll
 // token. The WireGuard private key never leaves the node.
 type EnrollRequest struct {
-	Hostname     string   `json:"hostname"`
-	OS           string   `json:"os"`
-	Arch         string   `json:"arch"`
-	Role         NodeRole `json:"role"`
-	WGPublicKey  string   `json:"wg_public_key"`
-	WGListenPort int      `json:"wg_listen_port"`
-	AgentVersion string   `json:"agent_version"`
+	KKTunPublicKey string   `json:"kktun_public_key,omitempty"`
+	Hostname       string   `json:"hostname"`
+	OS             string   `json:"os"`
+	Arch           string   `json:"arch"`
+	Role           NodeRole `json:"role"`
+	WGPublicKey    string   `json:"wg_public_key"`
+	WGListenPort   int      `json:"wg_listen_port"`
+	AgentVersion   string   `json:"agent_version"`
 }
 
 type EnrollResponse struct {
+	Transport     string `json:"transport,omitempty"`
 	NodeID        string `json:"node_id"`
 	AuthSecret    string `json:"auth_secret"`
 	OverlayIP     string `json:"overlay_ip"`
@@ -200,6 +202,7 @@ type TokenCreateResponse struct {
 }
 
 type NodeInfo struct {
+	Transport string    `json:"transport,omitempty"`
 	NodeID    string    `json:"node_id"`
 	Hostname  string    `json:"hostname"`
 	Role      NodeRole  `json:"role"`
@@ -276,6 +279,8 @@ type AdminLoginRequest struct {
 
 // LocalStatus is the agent's live view of its tunnels.
 type LocalStatus struct {
+	Transport      string      `json:"transport,omitempty"`
+	Connected      bool        `json:"connected,omitempty"`
 	NodeID         string      `json:"node_id"`
 	Hostname       string      `json:"hostname"`
 	Role           NodeRole    `json:"role"`
