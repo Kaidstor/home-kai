@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/kaidstor/home-kai/internal/agent"
@@ -50,6 +51,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   kai-agent up [--coordinator URL --token T --fingerprint FP] [--hub] [--listen-port N] [--state PATH]
                [--advertise-routes CIDR,CIDR] [--no-hosts] [--rekey-days N] [--direct-hub IPv4]
+               [--cert-dir PATH] [--cert-reload EXECUTABLE] [--cert-names DNS,DNS]
   kai-agent status [--state PATH]
   kai-agent rekey [--state PATH]    # rotate the WG key now (agent must be stopped)
   kai-agent version`)
@@ -70,6 +72,9 @@ func cmdUp(args []string) {
 		"comma-separated subnets this node offers to route (subnet router), e.g. 192.168.1.0/24; empty string clears")
 	noHosts := fs.Bool("no-hosts", false, "do not manage the kai block in /etc/hosts")
 	rekeyDays := fs.Int("rekey-days", 0, "auto-rotate the WireGuard key when older than N days (0 = never)")
+	certDir := fs.String("cert-dir", "", "directory for HTTPS key and certificate (empty = disabled)")
+	certReload := fs.String("cert-reload", "", "absolute executable to run after certificate installation (no shell, directory passed as argument)")
+	certNames := fs.String("cert-names", "", "comma-separated service DNS names assigned on the coordinator (empty = only the node name)")
 	_ = fs.Parse(args)
 	if *directHub != "" {
 		ip, err := netip.ParseAddr(*directHub)
@@ -78,7 +83,7 @@ func cmdUp(args []string) {
 		}
 		directIP = ip
 	}
-	routesFlagSet, noHostsFlagSet, rekeyFlagSet := false, false, false
+	routesFlagSet, noHostsFlagSet, rekeyFlagSet, certFlagSet := false, false, false, false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "advertise-routes":
@@ -87,6 +92,8 @@ func cmdUp(args []string) {
 			noHostsFlagSet = true
 		case "rekey-days":
 			rekeyFlagSet = true
+		case "cert-dir", "cert-reload", "cert-names":
+			certFlagSet = true
 		}
 	})
 
@@ -118,7 +125,26 @@ func cmdUp(args []string) {
 	}
 
 	// Behaviour flags may change on any restart, not only at enroll.
-	if routesFlagSet || noHostsFlagSet || rekeyFlagSet {
+	if routesFlagSet || noHostsFlagSet || rekeyFlagSet || certFlagSet {
+		if certFlagSet {
+			fs.Visit(func(f *flag.Flag) {
+				if f.Name == "cert-dir" {
+					st.CertDir = *certDir
+				}
+				if f.Name == "cert-reload" {
+					st.CertReload = *certReload
+				}
+				if f.Name == "cert-names" {
+					st.CertNames = text.Fields(*certNames)
+				}
+			})
+			if st.CertDir != "" && !filepath.IsAbs(st.CertDir) {
+				fatal(fmt.Errorf("--cert-dir must be absolute"))
+			}
+			if st.CertReload != "" && !filepath.IsAbs(st.CertReload) {
+				fatal(fmt.Errorf("--cert-reload must be an absolute executable path"))
+			}
+		}
 		if routesFlagSet {
 			st.AdvertiseRoutes = parseRoutesFlag(*advertiseRoutes)
 		}

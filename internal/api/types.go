@@ -361,3 +361,12 @@ type Event struct {
 type ErrorResponse struct {
 	Error string `json:"error"`
 }
+
+type CertificateRequest struct {
+	CSR []byte `json:"csr"`
+}
+
+type CertificateResponse struct {
+	FullchainPEM  string `json:"fullchain_pem,omitempty"`
+	RetryAfterSec int    `json:"retry_after_sec,omitempty"`
+}

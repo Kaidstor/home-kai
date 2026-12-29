@@ -21,12 +21,19 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/kaidstor/home-kai/internal/certificates"
 	"github.com/kaidstor/home-kai/internal/coordinator"
 	"github.com/kaidstor/home-kai/internal/coordinator/dns"
 	"github.com/kaidstor/home-kai/internal/coordinator/store"
 )
 
 type fileConfig struct {
+	ACME struct {
+		Enabled      bool                `toml:"enabled"`
+		DirectoryURL string              `toml:"directory_url"`
+		Email        string              `toml:"email"`
+		ServiceNames map[string][]string `toml:"service_names"`
+	} `toml:"acme"`
 	Listen         string `toml:"listen"`     // ":8443"
 	PublicURL      string `toml:"public_url"` // "https://vpn.example.com:8443"
 	DataDir        string `toml:"data_dir"`   // "/var/lib/kai"
@@ -153,6 +160,20 @@ func main() {
 		ReservedPorts:   cfg.ReservedPorts,
 	}, st, provider, log)
 
+	if cfg.ACME.Enabled {
+		txt, ok := provider.(certificates.TXTProvider)
+		if !ok {
+			fatal(fmt.Errorf("acme.enabled requires a DNS provider with TXT support"))
+		}
+		dir := filepath.Join(cfg.DataDir, "acme")
+		issuer, err := certificates.NewIssuer(dir, cfg.ACME.DirectoryURL, cfg.ACME.Email, cfg.DNS.Zone, txt, log)
+		if err != nil {
+			fatal(err)
+		}
+		if err := srv.EnableCertificates(filepath.Join(dir, "certificates"), issuer, cfg.ACME.ServiceNames); err != nil {
+			fatal(err)
+		}
+	}
 	handler := srv.Handler()
 
 	// Devices enrolled before DNS was configured get their names on start.

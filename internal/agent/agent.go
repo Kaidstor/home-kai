@@ -171,6 +171,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	go a.syncLoop(ctx)
 	go a.serveLocalAPI(ctx)
 	go a.rekeyLoop(ctx)
+	go a.certificateLoop(ctx)
 	if a.st.Role != api.RoleHub {
 		a.startRouteRecovery(ctx)
 		go a.probeLoop(ctx) // M3: hunt for direct paths to other spokes

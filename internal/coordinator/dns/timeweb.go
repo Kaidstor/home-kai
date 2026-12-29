@@ -16,10 +16,10 @@ const twBaseURL = "https://api.timeweb.cloud"
 
 var errTwNotFound = errors.New("timeweb: not found")
 
-// Timeweb manages A records in one DNS zone via the Timeweb Cloud API
+// Timeweb manages records in one DNS zone via the Timeweb Cloud API
 // (token: panel → «API и Terraform»). The zone must be delegated to Timeweb NS.
 //
-// API model quirk: a record created with a `subdomain` field is NOT listed in
+// API model quirk: an A record created with a `subdomain` field is NOT listed in
 // the zone — it lives in a per-fqdn namespace and is read, updated and
 // deleted via /domains/{fqdn}/dns-records (verified empirically; the zone
 // listing shows zone-level records only).

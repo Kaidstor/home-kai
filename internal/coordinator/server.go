@@ -65,6 +65,7 @@ type Config struct {
 }
 
 type Server struct {
+	certificates *CertificateService
 	cfg   Config
 	store *store.Store
 	dns   dns.Provider
@@ -179,6 +180,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/netmap", s.withNode(s.handleNetmap))
 	mux.HandleFunc("POST /v1/status", s.withNode(s.handleStatus))
 	mux.HandleFunc("POST /v1/rekey", s.withNode(s.handleRekey))
+	mux.HandleFunc("POST /v1/certificate", s.withNode(s.handleCertificate))
 	mux.HandleFunc("POST /v1/admin/tokens", s.withAdmin(s.handleTokenCreate))
 	mux.HandleFunc("GET /v1/admin/nodes", s.withAdmin(s.handleNodeList))
 	mux.HandleFunc("DELETE /v1/admin/nodes/{id}", s.withAdmin(s.handleNodeDelete))
