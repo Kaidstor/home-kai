@@ -3,6 +3,7 @@
 package kktun
 
 import (
+	"bufio"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"math/big"
 	"net/netip"
+	"slices"
 	"time"
 )
 
@@ -39,25 +41,32 @@ func Addresses(p []byte) (src, dst netip.Addr, ok bool) {
 	return netip.AddrFrom4([4]byte(p[12:16])), netip.AddrFrom4([4]byte(p[16:20])), true
 }
 
+func AppendFrame(dst, p []byte) []byte {
+	dst = slices.Grow(dst, len(p)+2)
+	dst = binary.BigEndian.AppendUint16(dst, uint16(len(p)))
+	return append(dst, p...)
+}
+
 func Frame(p []byte) []byte {
-	b := make([]byte, len(p)+2)
-	binary.BigEndian.PutUint16(b, uint16(len(p)))
-	copy(b[2:], p)
-	return b
+	return AppendFrame(make([]byte, 0, len(p)+2), p)
 }
 
 func Receive(r io.Reader, mtu int, deliver func([]byte) error) error {
+	br, ok := r.(*bufio.Reader)
+	if !ok {
+		br = bufio.NewReaderSize(r, 32*1024)
+	}
 	var size [2]byte
 	buf := make([]byte, mtu)
 	for {
-		if _, err := io.ReadFull(r, size[:]); err != nil {
+		if _, err := io.ReadFull(br, size[:]); err != nil {
 			return err
 		}
 		n := int(binary.BigEndian.Uint16(size[:]))
 		if n < 20 || n > mtu {
 			return fmt.Errorf("invalid KKTun IP length %d", n)
 		}
-		if _, err := io.ReadFull(r, buf[:n]); err != nil {
+		if _, err := io.ReadFull(br, buf[:n]); err != nil {
 			return err
 		}
 		if err := deliver(buf[:n]); err != nil {

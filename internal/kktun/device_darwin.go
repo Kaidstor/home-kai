@@ -5,20 +5,53 @@ import (
 	"io"
 	"net/netip"
 	"os/exec"
+	"sync"
 
 	"golang.zx2c4.com/wireguard/tun"
 )
 
-type utun struct{ tun.Device }
+type utun struct {
+	tun.Device
 
-func (d utun) Read(p []byte) (int, error) {
-	b := make([]byte, len(p)+4)
-	sizes := []int{0}
-	_, err := d.Device.Read([][]byte{b}, sizes, 4)
-	return copy(p, b[4:4+sizes[0]]), err
+	readMu    sync.Mutex
+	readBuf   []byte
+	readBufs  [1][]byte
+	readSizes [1]int
+
+	writeMu   sync.Mutex
+	writeBuf  []byte
+	writeBufs [1][]byte
 }
-func (d utun) Write(p []byte) (int, error) {
-	_, err := d.Device.Write([][]byte{append(make([]byte, 4), p...)}, 4)
+
+func (d *utun) Read(p []byte) (int, error) {
+	d.readMu.Lock()
+	defer d.readMu.Unlock()
+	need := len(p) + 4
+	if cap(d.readBuf) < need {
+		d.readBuf = make([]byte, need)
+	}
+	b := d.readBuf[:need]
+	d.readBufs[0] = b
+	d.readSizes[0] = 0
+	n, err := d.Device.Read(d.readBufs[:], d.readSizes[:], 4)
+	if n == 0 || d.readSizes[0] <= 0 {
+		return 0, err
+	}
+	return copy(p, b[4:4+d.readSizes[0]]), err
+}
+
+func (d *utun) Write(p []byte) (int, error) {
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	need := len(p) + 4
+	if cap(d.writeBuf) < need {
+		d.writeBuf = make([]byte, need)
+	}
+	b := d.writeBuf[:need]
+	clear(b[:4])
+	copy(b[4:], p)
+	d.writeBufs[0] = b
+	_, err := d.Device.Write(d.writeBufs[:], 4)
 	if err != nil {
 		return 0, err
 	}
@@ -44,5 +77,9 @@ func OpenClient(addr netip.Addr, overlay netip.Prefix, mtu int) (io.ReadWriteClo
 			return nil, fmt.Errorf("%s: %w: %s", args[0], err, out)
 		}
 	}
-	return utun{d}, nil
+	return &utun{
+		Device:   d,
+		readBuf:  make([]byte, mtu+5),
+		writeBuf: make([]byte, mtu+4),
+	}, nil
 }
