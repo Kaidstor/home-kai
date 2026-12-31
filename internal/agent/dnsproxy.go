@@ -21,12 +21,10 @@ import (
 const (
 	dnsProxyMaxCacheEntries = 2048
 	dnsProxyMaxCacheTTL     = time.Hour
+	dnsProxyMaxEDNSUDPSize  = 1232
 )
 
-var (
-	errUpstreamFailed = errors.New("dns upstream failed")
-	errOversizedUDP   = errors.New("cached dns response exceeds client udp size")
-)
+var errUpstreamFailed = errors.New("dns upstream failed")
 
 // dnsProxy is the hub's overlay DNS responder: it answers *.kai names from
 // the netmap host list and forwards everything else to public resolvers.
@@ -155,25 +153,20 @@ func (p *dnsProxy) forward(w dns.ResponseWriter, req *dns.Msg) {
 		qclass: q.Qclass,
 		proto:  proto,
 	}
+	hasEDNS := req.IsEdns0() != nil
 	maxWire := 0
 	if proto == "udp" {
 		maxWire = maxUDPSize(req)
 	}
 
-	if resp, oversized, ok := p.cache.get(key, p.now(), maxWire); ok {
-		customizeResponse(resp, req)
+	if resp, ok := p.lookupCache(key, req, proto, maxWire); ok {
 		_ = w.WriteMsg(resp)
-		return
-	} else if oversized {
-		p.writeUpstreamOrServfail(w, req, p.exchangeUpstream(req, proto))
 		return
 	}
 
-	v, err, _ := p.sf.Do(key.sfKey(), func() (any, error) {
-		if resp, oversized, ok := p.cache.get(key, p.now(), maxWire); ok {
+	v, err, _ := p.sf.Do(key.sfKey(hasEDNS, maxWire), func() (any, error) {
+		if resp, ok := p.lookupCache(key, req, proto, maxWire); ok {
 			return resp, nil
-		} else if oversized {
-			return nil, errOversizedUDP
 		}
 		resp := p.exchangeUpstream(req, proto)
 		if resp == nil {
@@ -184,10 +177,6 @@ func (p *dnsProxy) forward(w dns.ResponseWriter, req *dns.Msg) {
 		}
 		return resp, nil
 	})
-	if errors.Is(err, errOversizedUDP) {
-		p.writeUpstreamOrServfail(w, req, p.exchangeUpstream(req, proto))
-		return
-	}
 	if err != nil || v == nil {
 		p.writeServfail(w, req)
 		return
@@ -195,12 +184,21 @@ func (p *dnsProxy) forward(w dns.ResponseWriter, req *dns.Msg) {
 
 	// Singleflight result is shared across coalesced callers; always copy before mutating.
 	out := v.(*dns.Msg).Copy()
-	if proto == "udp" && out.Len() > maxWire {
-		p.writeUpstreamOrServfail(w, req, p.exchangeUpstream(req, proto))
-		return
-	}
 	customizeResponse(out, req)
 	_ = w.WriteMsg(out)
+}
+
+func (p *dnsProxy) lookupCache(key dnsProxyCacheKey, req *dns.Msg, proto string, maxWire int) (*dns.Msg, bool) {
+	resp, ok := p.cache.get(key, p.now())
+	if !ok {
+		return nil, false
+	}
+	customizeResponse(resp, req)
+	// Check final wire length after adding OPT (for EDNS0 clients) so UDP answers never exceed client buffer.
+	if proto == "udp" && resp.Len() > maxWire {
+		return nil, false
+	}
+	return resp, true
 }
 
 func (p *dnsProxy) exchangeUpstream(req *dns.Msg, proto string) *dns.Msg {
@@ -236,11 +234,21 @@ type dnsProxyCacheKey struct {
 	proto  string
 }
 
-func (k dnsProxyCacheKey) sfKey() string {
+func (k dnsProxyCacheKey) sfKey(hasEDNS bool, maxWire int) string {
 	var b strings.Builder
-	b.Grow(len(k.name) + 16)
+	b.Grow(len(k.name) + 24)
 	b.WriteString(k.proto)
 	b.WriteByte('|')
+	if k.proto == "udp" {
+		if hasEDNS {
+			b.WriteByte('1')
+		} else {
+			b.WriteByte('0')
+		}
+		b.WriteByte('|')
+		b.WriteString(strconv.Itoa(maxWire))
+		b.WriteByte('|')
+	}
 	b.WriteString(strconv.FormatUint(uint64(k.qtype), 10))
 	b.WriteByte('|')
 	b.WriteString(strconv.FormatUint(uint64(k.qclass), 10))
@@ -254,7 +262,6 @@ type dnsProxyCacheEntry struct {
 	resp      *dns.Msg
 	storedAt  time.Time
 	expiresAt time.Time
-	wireLen   int
 }
 
 type dnsProxyCache struct {
@@ -278,19 +285,19 @@ func (c *dnsProxyCache) len() int {
 	return len(c.entries)
 }
 
-func (c *dnsProxyCache) get(key dnsProxyCacheKey, now time.Time, maxWireLen int) (resp *dns.Msg, oversized bool, ok bool) {
+func (c *dnsProxyCache) get(key dnsProxyCacheKey, now time.Time) (*dns.Msg, bool) {
 	c.mu.Lock()
 	el, found := c.entries[key]
 	if !found {
 		c.mu.Unlock()
-		return nil, false, false
+		return nil, false
 	}
 	ent := el.Value.(*dnsProxyCacheEntry)
 	if !now.Before(ent.expiresAt) {
 		c.order.Remove(el)
 		delete(c.entries, key)
 		c.mu.Unlock()
-		return nil, false, false
+		return nil, false
 	}
 	elapsed := now.Sub(ent.storedAt)
 	if elapsed < 0 {
@@ -301,12 +308,7 @@ func (c *dnsProxyCache) get(key dnsProxyCacheKey, now time.Time, maxWireLen int)
 		c.order.Remove(el)
 		delete(c.entries, key)
 		c.mu.Unlock()
-		return nil, false, false
-	}
-	// Never serve a cached EDNS-sized UDP answer to a client with a smaller UDP buffer.
-	if maxWireLen > 0 && ent.wireLen > maxWireLen {
-		c.mu.Unlock()
-		return nil, true, false
+		return nil, false
 	}
 	c.order.MoveToFront(el)
 	stored := ent.resp
@@ -314,7 +316,7 @@ func (c *dnsProxyCache) get(key dnsProxyCacheKey, now time.Time, maxWireLen int)
 
 	out := stored.Copy()
 	decrementTTLs(out, elapsedSec)
-	return out, false, true
+	return out, true
 }
 
 func (c *dnsProxyCache) set(key dnsProxyCacheKey, resp *dns.Msg, ttl time.Duration, now time.Time) {
@@ -322,12 +324,13 @@ func (c *dnsProxyCache) set(key dnsProxyCacheKey, resp *dns.Msg, ttl time.Durati
 		return
 	}
 	stored := resp.Copy()
+	// Strip upstream OPT before caching so plain-DNS and EDNS0 clients get RFC 6891-compliant responses.
+	stripOPT(stored)
 	ent := &dnsProxyCacheEntry{
 		key:       key,
 		resp:      stored,
 		storedAt:  now,
 		expiresAt: now.Add(ttl),
-		wireLen:   stored.Len(),
 	}
 
 	c.mu.Lock()
@@ -361,7 +364,13 @@ func (c *dnsProxyCache) set(key dnsProxyCacheKey, resp *dns.Msg, ttl time.Durati
 }
 
 func isCacheableRequest(req *dns.Msg) bool {
+	if req == nil || req.Response || !req.RecursionDesired {
+		return false
+	}
 	if len(req.Question) != 1 || req.Opcode != dns.OpcodeQuery {
+		return false
+	}
+	if len(req.Answer) > 0 || len(req.Ns) > 0 {
 		return false
 	}
 	q := req.Question[0]
@@ -375,11 +384,15 @@ func isCacheableRequest(req *dns.Msg) bool {
 	if req.CheckingDisabled || req.AuthenticatedData {
 		return false
 	}
+	optCount := 0
 	for _, rr := range req.Extra {
-		if opt, ok := rr.(*dns.OPT); ok {
-			if opt.Do() || opt.Version() != 0 || len(opt.Option) > 0 {
-				return false
-			}
+		opt, ok := rr.(*dns.OPT)
+		if !ok {
+			return false
+		}
+		optCount++
+		if optCount > 1 || opt.Do() || opt.Version() != 0 || len(opt.Option) > 0 {
+			return false
 		}
 	}
 	return true
@@ -390,7 +403,7 @@ func cacheableResponseTTL(resp *dns.Msg) (time.Duration, bool) {
 		return 0, false
 	}
 	var minTTL uint32
-	haveRR := false
+	haveAnswer := false
 	for _, rr := range resp.Answer {
 		if _, isOpt := rr.(*dns.OPT); isOpt {
 			continue
@@ -399,21 +412,26 @@ func cacheableResponseTTL(resp *dns.Msg) (time.Duration, bool) {
 		if ttl == 0 {
 			return 0, false
 		}
-		if !haveRR || ttl < minTTL {
+		if !haveAnswer || ttl < minTTL {
 			minTTL = ttl
-			haveRR = true
+			haveAnswer = true
 		}
 	}
-	if !haveRR {
+	if !haveAnswer {
 		return 0, false
 	}
 	for _, sec := range [][]dns.RR{resp.Ns, resp.Extra} {
 		for _, rr := range sec {
+			// OPT Hdr.Ttl encodes EDNS extended RCODE/version/DO flags, not a TTL.
 			if _, isOpt := rr.(*dns.OPT); isOpt {
 				continue
 			}
-			if rr.Header().Ttl == 0 {
+			ttl := rr.Header().Ttl
+			if ttl == 0 {
 				return 0, false
+			}
+			if ttl < minTTL {
+				minTTL = ttl
 			}
 		}
 	}
@@ -453,10 +471,39 @@ func decrementTTLs(m *dns.Msg, elapsedSec uint32) {
 	}
 }
 
+func stripOPT(m *dns.Msg) {
+	if len(m.Extra) == 0 {
+		return
+	}
+	out := m.Extra[:0]
+	for _, rr := range m.Extra {
+		if _, isOpt := rr.(*dns.OPT); !isOpt {
+			out = append(out, rr)
+		}
+	}
+	clear(m.Extra[len(out):])
+	if len(out) == 0 {
+		m.Extra = nil
+		return
+	}
+	m.Extra = out
+}
+
 func customizeResponse(resp, req *dns.Msg) {
 	resp.Id = req.Id
 	if len(resp.Question) > 0 && len(req.Question) > 0 {
 		resp.Question[0].Name = req.Question[0].Name
+	}
+	stripOPT(resp)
+	if reqOPT := req.IsEdns0(); reqOPT != nil {
+		size := reqOPT.UDPSize()
+		if size < 512 {
+			size = 512
+		}
+		if size > dnsProxyMaxEDNSUDPSize {
+			size = dnsProxyMaxEDNSUDPSize
+		}
+		resp.SetEdns0(size, false)
 	}
 }
 

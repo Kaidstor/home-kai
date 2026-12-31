@@ -4,6 +4,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -335,20 +336,7 @@ func TestDNSProxySingleflight(t *testing.T) {
 	})
 
 	clk := newFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
-	var nowCalls atomic.Int32
-	allMissedCache := make(chan struct{})
-	var closeOnce sync.Once
-	// Leader calls now() twice (outer cache.get + inside sf.Do) before hitting upstream;
-	// each waiter calls now() once in outer cache.get before blocking on sf.Do.
-	const targetNowCalls = 2 + waiters
-
 	p := newTestProxy([]string{up}, clk)
-	p.now = func() time.Time {
-		if nowCalls.Add(1) >= targetNowCalls {
-			closeOnce.Do(func() { close(allMissedCache) })
-		}
-		return clk.Now()
-	}
 
 	type result struct {
 		wantID   uint16
@@ -356,20 +344,24 @@ func TestDNSProxySingleflight(t *testing.T) {
 		msg      *dns.Msg
 	}
 	results := make([]result, waiters+1)
+	launched := make(chan struct{}, waiters)
 	var wg sync.WaitGroup
 
-	send := func(idx int, id uint16, name string) {
+	send := func(idx int, id uint16, name string, signalLaunch bool) {
 		defer wg.Done()
 		req := new(dns.Msg)
 		req.SetQuestion(name, dns.TypeA)
 		req.Id = id
 		w := &fakeDNSWriter{}
+		if signalLaunch {
+			launched <- struct{}{}
+		}
 		p.handle(w, req)
 		results[idx] = result{wantID: id, wantName: name, msg: w.msg}
 	}
 
 	wg.Add(1)
-	go send(0, 1000, "coalesce.example.")
+	go send(0, 1000, "coalesce.example.", false)
 	<-firstEntered
 
 	for i := range waiters {
@@ -378,10 +370,13 @@ func TestDNSProxySingleflight(t *testing.T) {
 		if i%2 == 1 {
 			name = "COALESCE.EXAMPLE."
 		}
-		go send(i+1, uint16(1001+i), name)
+		go send(i+1, uint16(1001+i), name, true)
 	}
 
-	<-allMissedCache
+	for range waiters {
+		<-launched
+	}
+	runtime.Gosched()
 	close(release)
 	wg.Wait()
 
@@ -401,6 +396,193 @@ func TestDNSProxySingleflight(t *testing.T) {
 		if len(res.msg.Answer) != 1 {
 			t.Fatalf("caller %d answers = %d, want 1", i, len(res.msg.Answer))
 		}
+	}
+}
+
+func TestDNSProxyCacheEDNSIsolation(t *testing.T) {
+	var hits atomic.Int32
+	up := startTestUpstream(t, "udp", func(w dns.ResponseWriter, r *dns.Msg) {
+		hits.Add(1)
+		m := new(dns.Msg)
+		m.SetReply(r)
+		name := strings.ToLower(r.Question[0].Name)
+		if name == "edge512.example." {
+			if opt := r.IsEdns0(); opt != nil && opt.UDPSize() <= 512 {
+				m.Truncated = true
+			} else {
+				// ~506 bytes uncompressed without OPT (<=512), ~517 bytes with 11-byte OPT (>512).
+				m.Answer = []dns.RR{
+					&dns.TXT{
+						Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 120},
+						Txt: []string{strings.Repeat("x", 220), strings.Repeat("y", 220)},
+					},
+				}
+			}
+		} else {
+			m.Answer = []dns.RR{
+				&dns.A{
+					Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 120},
+					A:   net.IPv4(203, 0, 113, 20),
+				},
+			}
+			m.Extra = []dns.RR{
+				&dns.A{
+					Hdr: dns.RR_Header{Name: "glue.example.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 120},
+					A:   net.IPv4(203, 0, 113, 21),
+				},
+			}
+		}
+		if r.IsEdns0() != nil {
+			opt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT}}
+			opt.SetUDPSize(4096)
+			opt.Option = append(opt.Option, &dns.EDNS0_NSID{Code: dns.EDNS0NSID, Nsid: "757073747265616d"})
+			m.Extra = append(m.Extra, opt)
+		}
+		_ = w.WriteMsg(m)
+	})
+
+	clk := newFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
+	p := newTestProxy([]string{up}, clk)
+
+	send := func(req *dns.Msg) *dns.Msg {
+		w := &fakeDNSWriter{}
+		p.handle(w, req)
+		return w.msg
+	}
+
+	// 1. EDNS0 populates cache; plain-DNS hit must NOT receive upstream OPT, while EDNS0 gets clean OPT.
+	edns1 := new(dns.Msg)
+	edns1.SetQuestion("edns-first.example.", dns.TypeA)
+	edns1.SetEdns0(4096, false)
+	respEDNS1 := send(edns1)
+	if opt := respEDNS1.IsEdns0(); opt == nil || opt.Version() != 0 || opt.Do() || len(opt.Option) != 0 || opt.UDPSize() != dnsProxyMaxEDNSUDPSize {
+		t.Fatalf("EDNS0 response OPT = %+v, want clean OPT with UDPSize=%d", opt, dnsProxyMaxEDNSUDPSize)
+	}
+
+	plainHit := send(func() *dns.Msg {
+		m := new(dns.Msg)
+		m.SetQuestion("edns-first.example.", dns.TypeA)
+		return m
+	}())
+	if hits.Load() != 1 {
+		t.Fatalf("expected cache hit for plain client, hits=%d", hits.Load())
+	}
+	if plainHit.IsEdns0() != nil {
+		t.Fatalf("plain-DNS client received OPT from EDNS0 cache entry: %+v", plainHit.Extra)
+	}
+	if len(plainHit.Extra) != 1 {
+		t.Fatalf("expected glue record preserved in Extra, got %+v", plainHit.Extra)
+	}
+
+	// 2. Plain-DNS populates cache; EDNS0 hit MUST receive a clean OPT record.
+	hits.Store(0)
+	plainFirst := send(func() *dns.Msg {
+		m := new(dns.Msg)
+		m.SetQuestion("plain-first.example.", dns.TypeA)
+		return m
+	}())
+	if plainFirst.IsEdns0() != nil {
+		t.Fatalf("plain-DNS first response had unexpected OPT: %+v", plainFirst.Extra)
+	}
+	ednsHit := send(func() *dns.Msg {
+		m := new(dns.Msg)
+		m.SetQuestion("plain-first.example.", dns.TypeA)
+		m.SetEdns0(1232, false)
+		return m
+	}())
+	if hits.Load() != 1 {
+		t.Fatalf("expected cache hit for EDNS0 client, hits=%d", hits.Load())
+	}
+	if opt := ednsHit.IsEdns0(); opt == nil || opt.Version() != 0 || opt.Do() || len(opt.Option) != 0 || opt.UDPSize() != 1232 {
+		t.Fatalf("EDNS0 hit OPT = %+v, want clean OPT with UDPSize=1232", opt)
+	}
+
+	// 3. Final size check must include OPT: fits 512B plain client, overflows 512B EDNS0 client (+11B OPT).
+	hits.Store(0)
+	edgeWarm := new(dns.Msg)
+	edgeWarm.SetQuestion("edge512.example.", dns.TypeTXT)
+	edgeWarm.SetEdns0(1232, false)
+	warmResp := send(edgeWarm)
+	if hits.Load() != 1 || len(warmResp.Answer) != 1 {
+		t.Fatalf("edge512 warm failed: hits=%d resp=%+v", hits.Load(), warmResp)
+	}
+	// Plain client (no OPT): wire length <= 512 -> served from cache.
+	edgePlain := new(dns.Msg)
+	edgePlain.SetQuestion("edge512.example.", dns.TypeTXT)
+	edgePlainResp := send(edgePlain)
+	if hits.Load() != 1 || edgePlainResp.Len() > 512 || edgePlainResp.IsEdns0() != nil {
+		t.Fatalf("edge512 plain hit: hits=%d len=%d opt=%v", hits.Load(), edgePlainResp.Len(), edgePlainResp.IsEdns0())
+	}
+	// EDNS0 client with UDPSize=512: cached payload + 11B OPT > 512 -> must bypass cache to upstream.
+	edgeEDNS512 := new(dns.Msg)
+	edgeEDNS512.SetQuestion("edge512.example.", dns.TypeTXT)
+	edgeEDNS512.SetEdns0(512, false)
+	edgeEDNS512Resp := send(edgeEDNS512)
+	if hits.Load() != 2 || !edgeEDNS512Resp.Truncated || edgeEDNS512Resp.IsEdns0() == nil {
+		t.Fatalf("edge512 EDNS(512): hits=%d tc=%v opt=%v, want hits=2 tc=true opt!=nil",
+			hits.Load(), edgeEDNS512Resp.Truncated, edgeEDNS512Resp.IsEdns0())
+	}
+}
+
+func TestDNSProxySingleflightUDPSizeIsolation(t *testing.T) {
+	plainEntered := make(chan struct{})
+	releasePlain := make(chan struct{})
+
+	up := startTestUpstream(t, "udp", func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		if r.IsEdns0() == nil {
+			close(plainEntered)
+			<-releasePlain
+			m.Truncated = true
+		} else {
+			m.Answer = []dns.RR{
+				&dns.TXT{
+					Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 120},
+					Txt: []string{strings.Repeat("a", 250), strings.Repeat("b", 250), strings.Repeat("c", 100)},
+				},
+			}
+			m.SetEdns0(4096, false)
+		}
+		_ = w.WriteMsg(m)
+	})
+
+	p := newTestProxy([]string{up}, newFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)))
+
+	var plainResp *dns.Msg
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req := new(dns.Msg)
+		req.SetQuestion("big-race.example.", dns.TypeTXT)
+		req.Id = 512
+		w := &fakeDNSWriter{}
+		p.handle(w, req)
+		plainResp = w.msg
+	}()
+	<-plainEntered
+
+	// While plain 512B request is still blocked in upstream, EDNS0 4096B request must complete
+	// independently with the full answer rather than coalescing and getting a false TC=1.
+	ednsReq := new(dns.Msg)
+	ednsReq.SetQuestion("big-race.example.", dns.TypeTXT)
+	ednsReq.Id = 4096
+	ednsReq.SetEdns0(4096, false)
+	ednsW := &fakeDNSWriter{}
+	p.handle(ednsW, ednsReq)
+
+	if ednsW.msg == nil || ednsW.msg.Truncated || len(ednsW.msg.Answer) != 1 || ednsW.msg.IsEdns0() == nil {
+		close(releasePlain)
+		wg.Wait()
+		t.Fatalf("EDNS0 4096B response while plain 512B in flight: %+v", ednsW.msg)
+	}
+
+	close(releasePlain)
+	wg.Wait()
+
+	if plainResp == nil || !plainResp.Truncated || plainResp.IsEdns0() != nil {
+		t.Fatalf("plain 512B response = %+v, want Truncated=true without OPT", plainResp)
 	}
 }
 
@@ -551,6 +733,53 @@ func TestDNSProxyCacheBypass(t *testing.T) {
 				return m
 			},
 		},
+		{
+			name: "RD=0",
+			build: func() *dns.Msg {
+				m := new(dns.Msg)
+				m.SetQuestion("nord.example.", dns.TypeA)
+				m.RecursionDesired = false
+				return m
+			},
+		},
+		{
+			name: "non-OPT in Extra",
+			build: func() *dns.Msg {
+				m := new(dns.Msg)
+				m.SetQuestion("extra.example.", dns.TypeA)
+				m.Extra = []dns.RR{
+					&dns.A{
+						Hdr: dns.RR_Header{Name: "extra.example.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+						A:   net.IPv4(192, 0, 2, 1),
+					},
+				}
+				return m
+			},
+		},
+		{
+			name: "non-empty Ns",
+			build: func() *dns.Msg {
+				m := new(dns.Msg)
+				m.SetQuestion("nsreq.example.", dns.TypeA)
+				m.Ns = []dns.RR{
+					&dns.NS{
+						Hdr: dns.RR_Header{Name: "nsreq.example.", Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 60},
+						Ns:  "ns1.example.",
+					},
+				}
+				return m
+			},
+		},
+		{
+			name: "duplicate OPT",
+			build: func() *dns.Msg {
+				m := new(dns.Msg)
+				m.SetQuestion("dupopt.example.", dns.TypeA)
+				m.SetEdns0(1232, false)
+				m.Extra = append(m.Extra, &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT}})
+				return m
+			},
+		},
 	}
 
 	for _, tc := range bypassCases {
@@ -560,6 +789,24 @@ func TestDNSProxyCacheBypass(t *testing.T) {
 		if udpHits.Load() != 2 {
 			t.Errorf("%s: upstream hits = %d, want 2", tc.name, udpHits.Load())
 		}
+	}
+
+	respMsg := new(dns.Msg)
+	respMsg.SetQuestion("respflag.example.", dns.TypeA)
+	respMsg.Response = true
+	if isCacheableRequest(respMsg) {
+		t.Fatal("request with Response=true must not be cacheable")
+	}
+	ansReq := new(dns.Msg)
+	ansReq.SetQuestion("ansreq.example.", dns.TypeA)
+	ansReq.Answer = []dns.RR{
+		&dns.A{
+			Hdr: dns.RR_Header{Name: "ansreq.example.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+			A:   net.IPv4(192, 0, 2, 2),
+		},
+	}
+	if isCacheableRequest(ansReq) {
+		t.Fatal("request with non-empty Answer must not be cacheable")
 	}
 
 	// Protocol separation: TCP-cached entry must not be served to a UDP query.
@@ -609,7 +856,8 @@ func TestDNSProxyCacheEviction(t *testing.T) {
 	up := startTestUpstream(t, "udp", func(w dns.ResponseWriter, r *dns.Msg) {
 		hits.Add(1)
 		ttl := uint32(300)
-		if strings.ToLower(r.Question[0].Name) == "short.example." {
+		name := strings.ToLower(r.Question[0].Name)
+		if name == "short.example." {
 			ttl = 10
 		}
 		m := new(dns.Msg)
@@ -619,6 +867,14 @@ func TestDNSProxyCacheEviction(t *testing.T) {
 				Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: ttl},
 				A:   net.IPv4(203, 0, 113, 50),
 			},
+		}
+		if name == "short-extra.example." {
+			m.Extra = []dns.RR{
+				&dns.A{
+					Hdr: dns.RR_Header{Name: "glue.example.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 10},
+					A:   net.IPv4(203, 0, 113, 51),
+				},
+			}
 		}
 		_ = w.WriteMsg(m)
 	})
@@ -670,6 +926,25 @@ func TestDNSProxyCacheEviction(t *testing.T) {
 	}
 	if hits.Load() != 0 {
 		t.Fatalf("live entries evicted despite expired entry present (hits=%d)", hits.Load())
+	}
+
+	// Entry expired via shorter Extra RR TTL (despite long Answer TTL) must also be evicted before live LRU entries.
+	p.cache = newDNSProxyCache(3)
+	_ = query(p, "short-extra.example", dns.TypeA)
+	_ = query(p, "live4.example", dns.TypeA)
+	_ = query(p, "live5.example", dns.TypeA)
+	_ = query(p, "short-extra.example", dns.TypeA) // make MRU
+	clk.Advance(15 * time.Second)
+	_ = query(p, "live6.example", dns.TypeA)
+	if p.cache.len() != 3 {
+		t.Fatalf("cache len after Extra-expired sweep = %d, want 3", p.cache.len())
+	}
+	hits.Store(0)
+	for _, name := range []string{"live4.example", "live5.example", "live6.example"} {
+		_ = query(p, name, dns.TypeA)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("live entries evicted despite Extra-expired entry present (hits=%d)", hits.Load())
 	}
 }
 
