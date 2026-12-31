@@ -124,9 +124,12 @@ const maxCandidates = 8
 
 // validCandidates keeps only literal ip:port endpoints worth dialling —
 // defense in depth against a coordinator handing out hostnames, loopback or
-// an unbounded list.
+// an unbounded list. At least one slot is reserved for a public (non-private)
+// reflexive endpoint so local LAN interfaces cannot evict it.
 func validCandidates(in []string) []string {
 	var out []string
+	seen := make(map[string]struct{}, min(len(in), maxCandidates))
+	hasPublic := false
 	for _, c := range in {
 		ap, err := netip.ParseAddrPort(c)
 		if err != nil || ap.Port() == 0 {
@@ -136,8 +139,23 @@ func validCandidates(in []string) []string {
 		if ip.IsLoopback() || ip.IsMulticast() || ip.IsUnspecified() {
 			continue
 		}
+		pub := !ip.IsPrivate() && !ip.IsLinkLocalUnicast()
+		if len(out) >= maxCandidates {
+			if pub {
+				out[len(out)-1] = c
+				break
+			}
+			continue
+		}
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
 		out = append(out, c)
-		if len(out) == maxCandidates {
+		if pub {
+			hasPublic = true
+		}
+		if len(out) == maxCandidates && hasPublic {
 			break
 		}
 	}
@@ -159,12 +177,12 @@ func (a *Agent) probeLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			a.probeStep(time.Now())
+			a.probeStep(ctx, time.Now())
 		}
 	}
 }
 
-func (a *Agent) probeStep(now time.Time) {
+func (a *Agent) probeStep(ctx context.Context, now time.Time) {
 	statuses, err := a.dev.Peers()
 	if err != nil {
 		a.log.Warn("probe: reading device peers failed", "err", err)
@@ -226,11 +244,11 @@ func (a *Agent) probeStep(now time.Time) {
 			}
 		}
 	}
-	nm := a.nm
+	hasNM := a.nm != nil
 	a.mu.Unlock()
 
-	if changed && nm != nil {
-		if err := a.applyNetmap(nm); err != nil {
+	if changed && hasNM {
+		if err := a.applyPeersOnly(ctx); err != nil {
 			a.log.Error("probe: reapplying peers failed", "err", err)
 		}
 	}

@@ -23,9 +23,11 @@ import (
 // through the in-process UAPI (IpcSet/IpcGet), addresses/routes through
 // ifconfig/route — same as wg-quick does.
 type darwinDevice struct {
-	name   string
-	dev    *device.Device
-	routes map[string]bool // extra subnet routes currently installed
+	name    string
+	dev     *device.Device
+	routes  map[string]bool // extra subnet routes currently installed
+	applied map[wgtypes.Key]appliedPeer
+	ipcSet  func(string) error // test hook; nil uses d.dev.IpcSet
 }
 
 func platformUp(cfg Config) (Device, error) {
@@ -68,7 +70,7 @@ func platformUp(cfg Config) (Device, error) {
 			return nil, fmt.Errorf("%s: %w: %s", strings.Join(c, " "), err, out)
 		}
 	}
-	return &darwinDevice{name: name, dev: dev, routes: map[string]bool{}}, nil
+	return &darwinDevice{name: name, dev: dev, routes: map[string]bool{}, applied: map[wgtypes.Key]appliedPeer{}}, nil
 }
 
 func (d *darwinDevice) Name() string { return d.name }
@@ -111,10 +113,29 @@ func (d *darwinDevice) ApplyPeers(peers []PeerConfig) error {
 	if err != nil {
 		return err
 	}
-	cfgs, err := toWGPeerConfigs(peers, current)
+	cfgs, next, err := diffWGPeerConfigs(peers, current, d.applied)
 	if err != nil {
 		return err
 	}
+	if len(cfgs) == 0 {
+		d.applied = next
+		return nil
+	}
+	set := d.dev.IpcSet
+	if d.ipcSet != nil {
+		set = d.ipcSet
+	}
+	if err := set(formatUAPIPeers(cfgs)); err != nil {
+		// Partial UAPI application leaves device state unknown; force full
+		// reconciliation on the next call.
+		clear(d.applied)
+		return err
+	}
+	d.applied = next
+	return nil
+}
+
+func formatUAPIPeers(cfgs []wgtypes.PeerConfig) string {
 	var b strings.Builder
 	for _, p := range cfgs {
 		fmt.Fprintf(&b, "public_key=%s\n", hex.EncodeToString(p.PublicKey[:]))
@@ -125,13 +146,19 @@ func (d *darwinDevice) ApplyPeers(peers []PeerConfig) error {
 		if p.Endpoint != nil {
 			fmt.Fprintf(&b, "endpoint=%s\n", p.Endpoint.String())
 		}
-		fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", int(p.PersistentKeepaliveInterval.Seconds()))
-		b.WriteString("replace_allowed_ips=true\n")
-		for _, pfx := range p.AllowedIPs {
-			fmt.Fprintf(&b, "allowed_ip=%s\n", pfx.String())
+		if p.PersistentKeepaliveInterval != nil {
+			fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", int(p.PersistentKeepaliveInterval.Seconds()))
+		}
+		// Only emit replace_allowed_ips when AllowedIPs changed: wireguard-go
+		// removes and re-inserts routes on replace_allowed_ips=true.
+		if p.ReplaceAllowedIPs {
+			b.WriteString("replace_allowed_ips=true\n")
+			for _, pfx := range p.AllowedIPs {
+				fmt.Fprintf(&b, "allowed_ip=%s\n", pfx.String())
+			}
 		}
 	}
-	return d.dev.IpcSet(b.String())
+	return b.String()
 }
 
 func (d *darwinDevice) SetPrivateKey(key wgtypes.Key) error {

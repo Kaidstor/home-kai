@@ -82,7 +82,10 @@ func (a *Agent) localEndpoints() []string {
 }
 
 func virtualIface(name string) bool {
-	for _, p := range []string{"docker", "br-", "veth", "utun", "kai", "virbr", "tailscale", "wg"} {
+	for _, p := range []string{
+		"docker", "br-", "veth", "utun", "kai", "virbr", "tailscale", "wg",
+		"vmnet", "vboxnet", "bridge", "tun", "tap", "podman", "cni", "flannel", "zt", "awdl", "llw",
+	} {
 		if strings.HasPrefix(name, p) {
 			return true
 		}
