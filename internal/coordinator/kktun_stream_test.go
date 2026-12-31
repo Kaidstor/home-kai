@@ -21,6 +21,22 @@ import (
 	"github.com/kaidstor/home-kai/internal/wgkeys"
 )
 
+func TestKKTunBatchFiltersEveryFrameAndPreservesOrder(t *testing.T) {
+	frame := func(src byte, size int) []byte {
+		p := make([]byte, size)
+		p[0], p[2], p[3], p[12], p[15] = 0x45, byte(size>>8), byte(size), 100, src
+		return kktun.Frame(p)
+	}
+	first, last := frame(2, 20), frame(3, 1420)
+	s := ipSession{queue: make(chan []byte, 2)}
+	s.queue <- frame(0, 100)
+	s.queue <- last
+	got, count := s.batch(nil, first, 1420, func(ip netip.Addr) bool { return ip.As4()[3] != 0 })
+	if count != 2 || !bytes.Equal(got, append(first, last...)) {
+		t.Fatalf("mixed burst returned %d packets, %d bytes", count, len(got))
+	}
+}
+
 func TestKKTunSignedStream(t *testing.T) {
 	ts, s := newTestServerSrv(t)
 	enroll(t, ts, createToken(t, ts), api.RoleHub)

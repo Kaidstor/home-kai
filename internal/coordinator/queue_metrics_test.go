@@ -19,7 +19,7 @@ func TestQueueBurstBetweenCollections(t *testing.T) {
 			io.Reader
 			io.Writer
 		}{io.MultiReader(bytes.NewReader(p), bytes.NewReader(p)), io.Discard},
-		peers: map[netip.Addr]*ipSession{ip: {queue: q}},
+		peers: map[netip.Addr]*ipSession{ip: {queue: q, traffic: &ipTraffic{}}},
 	}
 	s.gateway = g
 	if err := g.route(1420); err != io.EOF {

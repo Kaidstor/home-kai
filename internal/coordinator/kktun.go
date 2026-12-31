@@ -18,6 +18,11 @@ import (
 	"github.com/kaidstor/home-kai/internal/kktun"
 )
 
+const (
+	kktunBatchMaxBytes   = 32 * 1024
+	kktunBatchMaxPackets = 32
+)
+
 type ipGateway struct {
 	pool    netip.Prefix
 	pin     string
@@ -30,12 +35,16 @@ type ipGateway struct {
 	failed  chan struct{}
 }
 type ipTraffic struct {
-	nodeID string
-	rx, tx atomic.Uint64
+	nodeID           string
+	rx, tx           atomic.Uint64
+	offered, drops   atomic.Uint64
+	packets, batches atomic.Uint64
+	writeErrors      atomic.Uint64
 }
 type ipSession struct {
-	queue chan []byte
-	stop  chan struct{}
+	queue   chan []byte
+	stop    chan struct{}
+	traffic *ipTraffic
 }
 
 func (s *Server) EnableKKTun(pool netip.Prefix, pin string) error {
@@ -126,12 +135,14 @@ func (g *ipGateway) route(mtu int) error {
 		}
 		g.mu.Lock()
 		if peer := g.peers[dst]; peer != nil {
+			peer.traffic.offered.Add(1)
 			select {
 			case peer.queue <- kktun.Frame(buf[:n]):
 				g.peak = max(g.peak, len(peer.queue))
 			default:
 				g.peak = cap(peer.queue)
 				g.drops++
+				peer.traffic.drops.Add(1)
 			}
 		}
 		g.mu.Unlock()
@@ -170,6 +181,7 @@ func (s *Server) handleIP(w http.ResponseWriter, r *http.Request, node store.Nod
 	if old := g.peers[ip]; old != nil {
 		close(old.stop)
 	}
+	session.traffic = traffic
 	g.peers[ip] = session
 	g.mu.Unlock()
 	defer func() {
@@ -209,6 +221,12 @@ func (s *Server) handleIP(w http.ResponseWriter, r *http.Request, node store.Nod
 			return err
 		})
 	}()
+	checkWake := func() bool {
+		wake = s.wakeChan()
+		fresh, err := s.store.NodeByID(node.ID)
+		return err == nil && fresh.WGPubKey == current.WGPubKey && fresh.OverlayIP == node.OverlayIP && s.ipAccess(fresh)
+	}
+	batch := make([]byte, 0, kktunBatchMaxBytes)
 	for {
 		select {
 		case <-done:
@@ -220,26 +238,62 @@ func (s *Server) handleIP(w http.ResponseWriter, r *http.Request, node store.Nod
 		case <-r.Context().Done():
 			return
 		case <-wake:
-			wake = s.wakeChan()
-			fresh, err := s.store.NodeByID(node.ID)
-			if err != nil || fresh.WGPubKey != current.WGPubKey || fresh.OverlayIP != node.OverlayIP || !s.ipAccess(fresh) {
+			if !checkWake() {
 				return
 			}
 		case pkt := <-session.queue:
-			src, _, ok := kktun.Addresses(pkt[2:])
-			if !ok || !allowedIP(src) {
+			payload, count := session.batch(batch, pkt, s.cfg.MTU, allowedIP)
+			if count == 0 {
 				continue
+			}
+			// A full queue can win the outer select even after revocation.
+			select {
+			case <-done:
+				return
+			case <-g.failed:
+				return
+			case <-session.stop:
+				return
+			case <-r.Context().Done():
+				return
+			case <-wake:
+				if !checkWake() {
+					return
+				}
+			default:
 			}
 			if rc.SetWriteDeadline(time.Now().Add(20*time.Second)) != nil {
 				return
 			}
-			if _, err := w.Write(pkt); err != nil || rc.Flush() != nil {
+			if n, err := w.Write(payload); err != nil || n != len(payload) || rc.Flush() != nil {
+				traffic.writeErrors.Add(1)
 				return
 			}
-			traffic.tx.Add(uint64(len(pkt) - 2))
+			traffic.tx.Add(uint64(len(payload) - 2*count))
+			traffic.packets.Add(uint64(count))
+			traffic.batches.Add(1)
 			if rc.SetWriteDeadline(time.Time{}) != nil {
 				return
 			}
+		}
+	}
+}
+
+func (s *ipSession) batch(dst, pkt []byte, mtu int, allowed func(netip.Addr) bool) ([]byte, int) {
+	dst = dst[:0]
+	count := 0
+	for seen := 1; ; seen++ {
+		if src, _, ok := kktun.Addresses(pkt[2:]); ok && allowed(src) {
+			dst = append(dst, pkt...)
+			count++
+		}
+		if seen == kktunBatchMaxPackets || len(dst)+mtu+2 > kktunBatchMaxBytes {
+			return dst, count
+		}
+		select {
+		case pkt = <-s.queue:
+		default:
+			return dst, count
 		}
 	}
 }

@@ -122,6 +122,9 @@ func (s *Server) metrics(w http.ResponseWriter, collect bool) {
 		metric("kai_kktun_queue_depth", "Longest outbound queue in packets.", depth)
 		metric("kai_kktun_queue_peak", "Highest queue depth since the last local collection.", peak)
 		fmt.Fprintf(&b, "# TYPE kai_kktun_queue_drops_total counter\nkai_kktun_queue_drops_total %d\n", drops)
+		for _, name := range []string{"queue_offered", "queue_drops", "tx_packets", "tx_batches", "write_errors"} {
+			fmt.Fprintf(&b, "# TYPE kai_kktun_peer_%s_total counter\n", name)
+		}
 		for _, n := range nodes {
 			if !n.IsKKTun() {
 				continue
@@ -130,12 +133,18 @@ func (s *Server) metrics(w http.ResponseWriter, collect bool) {
 			if err != nil {
 				continue
 			}
-			var rx, tx uint64
-			if c := traffic[ip]; c != nil && c.nodeID == n.ID {
-				rx, tx = c.rx.Load(), c.tx.Load()
+			c := traffic[ip]
+			if c == nil || c.nodeID != n.ID {
+				c = &ipTraffic{}
 			}
-			fmt.Fprintf(&b, "kai_peer_rx_bytes_total{transport=\"kktun\",device=%q,ip=%q} %d\n", n.Name, n.OverlayIP, rx)
-			fmt.Fprintf(&b, "kai_peer_tx_bytes_total{transport=\"kktun\",device=%q,ip=%q} %d\n", n.Name, n.OverlayIP, tx)
+			labels := fmt.Sprintf("device=%q,ip=%q", n.Name, n.OverlayIP)
+			fmt.Fprintf(&b, "kai_peer_rx_bytes_total{transport=\"kktun\",%s} %d\n", labels, c.rx.Load())
+			fmt.Fprintf(&b, "kai_peer_tx_bytes_total{transport=\"kktun\",%s} %d\n", labels, c.tx.Load())
+			fmt.Fprintf(&b, "kai_kktun_peer_queue_offered_total{%s} %d\n", labels, c.offered.Load())
+			fmt.Fprintf(&b, "kai_kktun_peer_queue_drops_total{%s} %d\n", labels, c.drops.Load())
+			fmt.Fprintf(&b, "kai_kktun_peer_tx_packets_total{%s} %d\n", labels, c.packets.Load())
+			fmt.Fprintf(&b, "kai_kktun_peer_tx_batches_total{%s} %d\n", labels, c.batches.Load())
+			fmt.Fprintf(&b, "kai_kktun_peer_write_errors_total{%s} %d\n", labels, c.writeErrors.Load())
 		}
 	}
 

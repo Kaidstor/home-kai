@@ -542,13 +542,121 @@
       ]
     },
     {
+      "id": 15,
+      "type": "timeseries",
+      "title": "KKTun · доля сбросов по устройствам",
+      "description": "Доля пакетов, отброшенных переполненной очередью хаба за 5 минут. Если на устройство ничего не отправляли, точки нет.",
+      "gridPos": {
+        "x": 0,
+        "y": 19,
+        "w": 12,
+        "h": 7
+      },
+      "datasource": {
+        "type": "victoriametrics-metrics-datasource",
+        "uid": "vmetrics"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12,
+            "lineWidth": 2,
+            "showPoints": "auto",
+            "spanNulls": false
+          },
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * increase(kai_kktun_peer_queue_drops_total[5m]) / (increase(kai_kktun_peer_queue_offered_total[5m]) > 0)",
+          "legendFormat": "{{device}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "KKTun · пакетов на запись",
+      "description": "Среднее число IP-пакетов в одной успешной записи на устройство за 5 минут. Одиночные пакеты уходят сразу.",
+      "gridPos": {
+        "x": 12,
+        "y": 19,
+        "w": 12,
+        "h": 7
+      },
+      "datasource": {
+        "type": "victoriametrics-metrics-datasource",
+        "uid": "vmetrics"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12,
+            "lineWidth": 2,
+            "showPoints": "auto",
+            "spanNulls": false
+          },
+          "decimals": 2
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(kai_kktun_peer_tx_packets_total[5m]) / (increase(kai_kktun_peer_tx_batches_total[5m]) > 0)",
+          "legendFormat": "{{device}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
       "id": 11,
       "type": "bargauge",
       "title": "От устройств на хаб · за период",
       "description": "Десять устройств с наибольшим объёмом трафика за выбранный период.",
       "gridPos": {
         "x": 0,
-        "y": 19,
+        "y": 26,
         "w": 12,
         "h": 9
       },
@@ -597,7 +705,7 @@
       "description": "Десять устройств с наибольшим объёмом трафика за выбранный период.",
       "gridPos": {
         "x": 12,
-        "y": 19,
+        "y": 26,
         "w": 12,
         "h": 9
       },
@@ -646,7 +754,7 @@
       "description": "Счётчики WireGuard могут сбрасываться при пересоздании пира или интерфейса. KKTun считает с запуска координатора. Эти значения не зависят от начала выбранного периода.",
       "gridPos": {
         "x": 0,
-        "y": 28,
+        "y": 35,
         "w": 12,
         "h": 15
       },
@@ -695,7 +803,7 @@
       "description": "Счётчики WireGuard могут сбрасываться при пересоздании пира или интерфейса. KKTun считает с запуска координатора. Эти значения не зависят от начала выбранного периода.",
       "gridPos": {
         "x": 12,
-        "y": 28,
+        "y": 35,
         "w": 12,
         "h": 15
       },
