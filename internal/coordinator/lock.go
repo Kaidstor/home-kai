@@ -170,9 +170,9 @@ func (s *Server) handleLockSign(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	pending, activated, err := s.store.ApplyLockSigs(updates, metaLockActive)
+	pending, activated, err := s.store.ApplyLockSigs(updates, metaLockPubKey, pub, metaLockActive)
 	if errors.Is(err, store.ErrLockBindingChanged) {
-		writeErr(w, http.StatusConflict, "binding changed while signing; refresh pending bindings and retry")
+		writeErr(w, http.StatusConflict, "binding or lock key changed while signing; refresh pending bindings and retry")
 		return
 	}
 	if err != nil {

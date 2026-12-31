@@ -353,7 +353,14 @@ func (s *Server) BackfillDNS(ctx context.Context) {
 			if fqdn == "" {
 				continue
 			}
-			if err := s.store.SetNodeDNSName(n.ID, fqdn); err != nil {
+			err := s.store.SetNodeDNSName(n.ID, fqdn)
+			if errors.Is(err, store.ErrNotFound) {
+				if delErr := s.dns.DeleteA(ctx, fqdn); delErr != nil {
+					s.log.Warn("dns backfill: orphan record cleanup failed", "fqdn", fqdn, "err", delErr)
+				}
+				continue
+			}
+			if err != nil {
 				s.log.Warn("dns backfill: store update failed", "node", n.Name, "err", err)
 				continue
 			}
@@ -370,7 +377,14 @@ func (s *Server) BackfillDNS(ctx context.Context) {
 			if fqdn == "" {
 				continue
 			}
-			if err := s.store.SetStaticPeerDNSName(p.ID, fqdn); err != nil {
+			err := s.store.SetStaticPeerDNSName(p.ID, fqdn)
+			if errors.Is(err, store.ErrNotFound) {
+				if delErr := s.dns.DeleteA(ctx, fqdn); delErr != nil {
+					s.log.Warn("dns backfill: orphan record cleanup failed", "fqdn", fqdn, "err", delErr)
+				}
+				continue
+			}
+			if err != nil {
 				s.log.Warn("dns backfill: store update failed", "peer", p.Name, "err", err)
 				continue
 			}

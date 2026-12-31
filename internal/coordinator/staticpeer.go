@@ -3,6 +3,7 @@ package coordinator
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -74,9 +75,36 @@ func (s *Server) handleStaticPeerCreate(w http.ResponseWriter, r *http.Request) 
 
 	dnsName := s.ensureDNS(r.Context(), sp.OverlayIP)
 	if dnsName != "" {
-		if err := s.store.SetStaticPeerDNSName(sp.ID, dnsName); err != nil {
+		err := s.store.SetStaticPeerDNSName(sp.ID, dnsName)
+		if errors.Is(err, store.ErrNotFound) {
+			if delErr := s.dns.DeleteA(r.Context(), dnsName); delErr != nil {
+				s.log.Warn("static peer: orphan dns cleanup failed", "id", sp.ID, "fqdn", dnsName, "err", delErr)
+			}
+			cur, getErr := s.store.StaticPeerByID(sp.ID)
+			if errors.Is(getErr, store.ErrNotFound) {
+				writeErr(w, http.StatusConflict, "static peer was deleted during creation")
+				return
+			}
+			if getErr != nil {
+				s.errInternal(w, getErr)
+				return
+			}
+			dnsName = cur.DNSName
+		} else if err != nil {
+			if delErr := s.dns.DeleteA(r.Context(), dnsName); delErr != nil {
+				s.log.Warn("static peer: orphan dns cleanup failed", "id", sp.ID, "fqdn", dnsName, "err", delErr)
+			}
 			s.log.Warn("static peer: save dns name failed", "id", sp.ID, "fqdn", dnsName, "err", err)
 			dnsName = ""
+		}
+	} else if s.cfg.Domain != "" {
+		cur, getErr := s.store.StaticPeerByID(sp.ID)
+		if errors.Is(getErr, store.ErrNotFound) {
+			writeErr(w, http.StatusConflict, "static peer was deleted during creation")
+			return
+		}
+		if getErr == nil && cur.DNSName != "" {
+			dnsName = cur.DNSName
 		}
 	}
 	if _, err := s.bumpNetmap(); err != nil {

@@ -160,6 +160,10 @@ func TestApplyLockSigsAtomicRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := s.SetMeta("lock_pubkey", "LOCK_PUB_1"); err != nil {
+		t.Fatal(err)
+	}
+
 	// Rotate n_2's key after the signature batch was built: whole batch must roll back.
 	if err := s.SetNodeKey("n_2", "PK2_ROTATED"); err != nil {
 		t.Fatal(err)
@@ -168,7 +172,7 @@ func TestApplyLockSigsAtomicRollback(t *testing.T) {
 		{Kind: "node", ID: "n_1", WGPubKey: "PK1", OverlayIP: "100.87.0.1", Sig: "sig1"},
 		{Kind: "static", ID: "sp_1", WGPubKey: "PK3", OverlayIP: "100.87.0.3", Sig: "sig3"},
 		{Kind: "node", ID: "n_2", WGPubKey: "PK2", OverlayIP: "100.87.0.2", Sig: "sig2"},
-	}, "lock_active")
+	}, "lock_pubkey", "LOCK_PUB_1", "lock_active")
 	if !errors.Is(err, ErrLockBindingChanged) {
 		t.Fatalf("expected ErrLockBindingChanged on key mismatch, got %v", err)
 	}
@@ -187,7 +191,7 @@ func TestApplyLockSigsAtomicRollback(t *testing.T) {
 		{Kind: "node", ID: "n_1", WGPubKey: "PK1", OverlayIP: "100.87.0.1", Sig: "sig1"},
 		{Kind: "node", ID: "n_2", WGPubKey: "PK2_ROTATED", OverlayIP: "100.87.0.2", Sig: "sig2"},
 		{Kind: "static", ID: "sp_1", WGPubKey: "PK3", OverlayIP: "100.87.0.99", Sig: "sig3"},
-	}, "lock_active")
+	}, "lock_pubkey", "LOCK_PUB_1", "lock_active")
 	if !errors.Is(err, ErrLockBindingChanged) {
 		t.Fatalf("expected ErrLockBindingChanged on IP mismatch, got %v", err)
 	}
@@ -195,12 +199,36 @@ func TestApplyLockSigsAtomicRollback(t *testing.T) {
 		t.Fatalf("n_1 signature leaked after IP mismatch rollback: %q", n1.LockSig)
 	}
 
-	// Matching bindings commit atomically and activate the lock.
-	pending, activated, err := s.ApplyLockSigs([]LockSigUpdate{
+	// Changed or removed lock_pubkey must abort before writing any sigs or activating lock.
+	validSigs := []LockSigUpdate{
 		{Kind: "node", ID: "n_1", WGPubKey: "PK1", OverlayIP: "100.87.0.1", Sig: "sig1"},
 		{Kind: "node", ID: "n_2", WGPubKey: "PK2_ROTATED", OverlayIP: "100.87.0.2", Sig: "sig2"},
 		{Kind: "static", ID: "sp_1", WGPubKey: "PK3", OverlayIP: "100.87.0.3", Sig: "sig3"},
-	}, "lock_active")
+	}
+	if err := s.SetMeta("lock_pubkey", "LOCK_PUB_2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ApplyLockSigs(validSigs, "lock_pubkey", "LOCK_PUB_1", "lock_active"); !errors.Is(err, ErrLockBindingChanged) {
+		t.Fatalf("expected ErrLockBindingChanged on lock_pubkey rotation, got %v", err)
+	}
+	if err := s.DeleteMeta("lock_pubkey"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ApplyLockSigs(validSigs, "lock_pubkey", "LOCK_PUB_1", "lock_active"); !errors.Is(err, ErrLockBindingChanged) {
+		t.Fatalf("expected ErrLockBindingChanged when lock disabled, got %v", err)
+	}
+	if n1, _ := s.NodeByID("n_1"); n1.LockSig != "" {
+		t.Fatalf("n_1 signature persisted despite lock_pubkey mismatch: %q", n1.LockSig)
+	}
+	if active, _ := s.GetMeta("lock_active"); active != "" {
+		t.Fatalf("lock_active set despite lock_pubkey mismatch: %q", active)
+	}
+
+	// Matching lock_pubkey and bindings commit atomically and activate the lock.
+	if err := s.SetMeta("lock_pubkey", "LOCK_PUB_1"); err != nil {
+		t.Fatal(err)
+	}
+	pending, activated, err := s.ApplyLockSigs(validSigs, "lock_pubkey", "LOCK_PUB_1", "lock_active")
 	if err != nil || pending != 0 || !activated {
 		t.Fatalf("apply all: pending=%d activated=%v err=%v", pending, activated, err)
 	}

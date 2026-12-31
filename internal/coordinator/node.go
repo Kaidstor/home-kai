@@ -143,9 +143,36 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 
 	dnsName := s.ensureDNS(r.Context(), node.OverlayIP)
 	if dnsName != "" {
-		if err := s.store.SetNodeDNSName(node.ID, dnsName); err != nil {
+		err := s.store.SetNodeDNSName(node.ID, dnsName)
+		if errors.Is(err, store.ErrNotFound) {
+			if delErr := s.dns.DeleteA(r.Context(), dnsName); delErr != nil {
+				s.log.Warn("enroll: orphan dns cleanup failed", "id", node.ID, "fqdn", dnsName, "err", delErr)
+			}
+			cur, getErr := s.store.NodeByID(node.ID)
+			if errors.Is(getErr, store.ErrNotFound) {
+				writeErr(w, http.StatusConflict, "node was deleted during enrollment")
+				return
+			}
+			if getErr != nil {
+				s.errInternal(w, getErr)
+				return
+			}
+			dnsName = cur.DNSName
+		} else if err != nil {
+			if delErr := s.dns.DeleteA(r.Context(), dnsName); delErr != nil {
+				s.log.Warn("enroll: orphan dns cleanup failed", "id", node.ID, "fqdn", dnsName, "err", delErr)
+			}
 			s.log.Warn("enroll: save dns name failed", "id", node.ID, "fqdn", dnsName, "err", err)
 			dnsName = ""
+		}
+	} else if s.cfg.Domain != "" {
+		cur, getErr := s.store.NodeByID(node.ID)
+		if errors.Is(getErr, store.ErrNotFound) {
+			writeErr(w, http.StatusConflict, "node was deleted during enrollment")
+			return
+		}
+		if getErr == nil && cur.DNSName != "" {
+			dnsName = cur.DNSName
 		}
 	}
 

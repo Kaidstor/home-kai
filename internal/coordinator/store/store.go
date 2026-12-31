@@ -329,14 +329,15 @@ func (s *Store) SetNodeTags(id string, tags []string) error {
 	return s.execOne(`UPDATE nodes SET tags = ? WHERE id = ?`, text.JoinCSV(tags), id)
 }
 
-// SetNodeDNSName records a backfilled public DNS name (devices enrolled
-// before a DNS provider was configured).
+// SetNodeDNSName records a public DNS name only if the node does not have one
+// yet (both post-enroll assignment and startup backfill race safely on
+// dns_name = ''). Returns ErrNotFound when the node is missing or already named.
 func (s *Store) SetNodeDNSName(id, name string) error {
-	return s.execOne(`UPDATE nodes SET dns_name = ? WHERE id = ?`, name, id)
+	return s.execOne(`UPDATE nodes SET dns_name = ? WHERE id = ? AND dns_name = ''`, name, id)
 }
 
 func (s *Store) SetStaticPeerDNSName(id, name string) error {
-	return s.execOne(`UPDATE static_peers SET dns_name = ? WHERE id = ?`, name, id)
+	return s.execOne(`UPDATE static_peers SET dns_name = ? WHERE id = ? AND dns_name = ''`, name, id)
 }
 
 func (s *Store) SetStaticPeerTags(id string, tags []string) error {
@@ -425,10 +426,6 @@ func (s *Store) SetNodeLockSig(id, sig string) error {
 	return s.execOne(`UPDATE nodes SET lock_sig = ? WHERE id = ?`, sig, id)
 }
 
-func (s *Store) SetStaticPeerLockSig(id, sig string) error {
-	return s.execOne(`UPDATE static_peers SET lock_sig = ? WHERE id = ?`, sig, id)
-}
-
 func (s *Store) ClearLockSigs() error {
 	if _, err := s.db.Exec(`UPDATE nodes SET lock_sig = ''`); err != nil {
 		return err
@@ -445,12 +442,23 @@ type LockSigUpdate struct {
 	Sig       string
 }
 
-func (s *Store) ApplyLockSigs(sigs []LockSigUpdate, activeMetaKey string) (pending int, activated bool, err error) {
+func (s *Store) ApplyLockSigs(sigs []LockSigUpdate, pubMetaKey, expectedPubKey, activeMetaKey string) (pending int, activated bool, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, false, err
 	}
 	defer tx.Rollback()
+
+	if pubMetaKey != "" {
+		var curPub string
+		err := tx.QueryRow(`SELECT value FROM meta WHERE key = ?`, pubMetaKey).Scan(&curPub)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && (curPub == "" || curPub != expectedPubKey)) {
+			return 0, false, fmt.Errorf("%w: lock public key changed", ErrLockBindingChanged)
+		}
+		if err != nil {
+			return 0, false, err
+		}
+	}
 
 	for _, u := range sigs {
 		var res sql.Result
