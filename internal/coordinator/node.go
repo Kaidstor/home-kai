@@ -197,101 +197,20 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 // ones every status interval, so anything older belongs to a gone node.
 const endpointFreshness = 15 * time.Minute
 
-func (s *Server) buildNetmapFor(node store.Node, version int64) (api.Netmap, error) {
-	allNodes, err := s.store.Nodes()
+func (s *Server) buildNetmapFor(node store.Node, _ int64) (api.Netmap, error) {
+	return s.buildNetmapForAt(node, time.Now())
+}
+
+func (s *Server) buildNetmapForAt(node store.Node, now time.Time) (api.Netmap, error) {
+	snap, err := s.getNetmapSnapshot()
 	if err != nil {
 		return api.Netmap{}, err
 	}
-	// Unapproved nodes are invisible to everyone (and to the netmap builder).
-	nodes := make([]store.Node, 0, len(allNodes))
-	for _, n := range allNodes {
-		if n.Approved {
-			nodes = append(nodes, n)
-		}
+	fresh, ok := snap.nodeByID[node.ID]
+	if !ok {
+		return api.Netmap{}, store.ErrNotFound
 	}
-	statics, err := s.store.StaticPeers()
-	if err != nil {
-		return api.Netmap{}, err
-	}
-	eps, err := s.store.EndpointsByNode()
-	if err != nil {
-		return api.Netmap{}, err
-	}
-	var publishes []store.Publish
-	if node.Role == string(api.RoleHub) {
-		if publishes, err = s.store.Publishes(); err != nil {
-			return api.Netmap{}, err
-		}
-	}
-	lockPub, lockActive, err := s.lockState()
-	if err != nil {
-		return api.Netmap{}, err
-	}
-	if !lockActive {
-		lockPub = "" // arming phase: nothing distributed until everything is signed
-	}
-	policies, err := s.store.Policies()
-	if err != nil {
-		return api.Netmap{}, err
-	}
-	anyEnabled := false
-	for _, p := range policies {
-		if p.Enabled {
-			anyEnabled = true
-			break
-		}
-	}
-	now := time.Now()
-	candidates := map[string][]string{}
-	for id, list := range eps {
-		var local, observed []string
-		for _, e := range list {
-			if now.Sub(e.UpdatedAt) > endpointFreshness {
-				continue
-			}
-			if e.Kind == "local" {
-				local = append(local, e.Addr)
-			} else {
-				observed = append(observed, e.Addr)
-			}
-		}
-		// LAN candidates first: same-network pairs get the short path and
-		// punching a reflexive address is the fallback.
-		if all := append(local, observed...); len(all) > 0 {
-			candidates[id] = all
-		}
-	}
-	if anyEnabled {
-		// Non-Linux agents cannot enforce the filter locally. While the ACL is
-		// active they must not carry direct p2p paths that bypass it: withhold
-		// their candidates (nobody probes them) and give them none to probe —
-		// all their traffic then relays via the hub's forward filter.
-		if !filterCapable(node) {
-			candidates = nil
-		} else {
-			for _, n := range nodes {
-				if !filterCapable(n) {
-					delete(candidates, n.ID)
-				}
-			}
-		}
-	}
-	nm, err := BuildNetmap(node, nodes, statics, candidates, publishes, lockPub, s.cfg.OverlayCIDR, s.cfg.HubEndpoint, s.cfg.MTU, version)
-	if err != nil {
-		return api.Netmap{}, err
-	}
-	// ACL: compile this node's allow-rules. The filter turns on only once at
-	// least one *enabled* policy exists — otherwise the network stays open
-	// (backward compatible). FilterRules guard the node's own inbound traffic
-	// (INPUT); ForwardRules guard what it forwards for others (hub relay,
-	// subnet router) so static peers, LAN subnets and non-Linux nodes are
-	// covered too.
-	if anyEnabled {
-		nm.Self.FilterEnabled = true
-		nm.FilterRules = computeFilterRules(node, nodes, statics, policies)
-		nm.ForwardRules = computeForwardRules(node, nodes, statics, policies)
-	}
-	return nm, nil
+	return buildNetmapFromSnapshot(fresh, snap, s.cfg.OverlayCIDR, s.cfg.HubEndpoint, s.cfg.MTU, now)
 }
 
 // filterCapable reports whether a node's agent can enforce the ACL filter
@@ -308,26 +227,58 @@ func (s *Server) handleNetmap(w http.ResponseWriter, r *http.Request, node store
 		// An unapproved node sees nothing until the admin lets it in. Approval
 		// bumps the netmap, so waiting on the wake channel picks it up at once.
 		if !node.Approved {
-			select {
-			case <-wake:
-				if fresh, err := s.store.NodeByID(node.ID); err == nil {
-					node = fresh
-				}
-				continue
-			case <-deadline:
-				w.WriteHeader(http.StatusNotModified)
-				return
-			case <-r.Context().Done():
+			snap, err := s.getNetmapSnapshot()
+			if err != nil {
+				s.errInternal(w, err)
 				return
 			}
+			fresh, ok := snap.nodeByID[node.ID]
+			if !ok {
+				writeErr(w, http.StatusUnauthorized, "unknown node")
+				return
+			}
+			node = fresh
+			if !node.Approved {
+				select {
+				case <-wake:
+					continue
+				case <-deadline:
+					w.WriteHeader(http.StatusNotModified)
+					return
+				case <-r.Context().Done():
+					return
+				}
+			}
 		}
-		version, err := s.store.NetmapVersion()
+		version, err := s.currentNetmapVersion()
 		if err != nil {
 			s.errInternal(w, err)
 			return
 		}
 		if version > since {
-			nm, err := s.buildNetmapFor(node, version)
+			snap, err := s.getNetmapSnapshot()
+			if err != nil {
+				s.errInternal(w, err)
+				return
+			}
+			fresh, ok := snap.nodeByID[node.ID]
+			if !ok {
+				writeErr(w, http.StatusUnauthorized, "unknown node")
+				return
+			}
+			node = fresh
+			if !node.Approved {
+				select {
+				case <-wake:
+					continue
+				case <-deadline:
+					w.WriteHeader(http.StatusNotModified)
+					return
+				case <-r.Context().Done():
+					return
+				}
+			}
+			nm, err := buildNetmapFromSnapshot(node, snap, s.cfg.OverlayCIDR, s.cfg.HubEndpoint, s.cfg.MTU, time.Now())
 			if err != nil {
 				s.errInternal(w, err)
 				return
@@ -428,7 +379,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, node store
 		}
 	}
 
-	epChanged, err := s.store.ReplaceEndpointsBatch(updates, now, endpointFreshness)
+	epChanged, epRefreshed, err := s.store.ReplaceEndpointsBatch(updates, now, endpointFreshness)
 	if err != nil {
 		s.errInternal(w, err)
 		return
@@ -439,6 +390,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, node store
 	// only when it retracts a previously enabled route.
 	advChanged, enabledChanged, err := s.store.SetAdvertisedRoutes(node.ID, routes)
 	if err != nil {
+		if epRefreshed {
+			s.invalidateSnapshot()
+		}
 		s.errInternal(w, err)
 		return
 	}
@@ -447,12 +401,16 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, node store
 	}
 
 	// Endpoint/route changes alter M3 candidates or subnet routing — wake the
-	// long-polls. Unchanged heartbeats (the common case) bump nothing.
+	// long-polls. Unchanged heartbeats (the common case) bump nothing, but a
+	// silent timestamp refresh must still drop the cached snapshot so live
+	// endpoints do not age out after 15m.
 	if epChanged || enabledChanged {
 		if _, err := s.bumpNetmap(); err != nil {
 			s.errInternal(w, err)
 			return
 		}
+	} else if epRefreshed {
+		s.invalidateSnapshot()
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

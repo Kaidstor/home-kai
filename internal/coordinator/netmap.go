@@ -3,6 +3,7 @@ package coordinator
 import (
 	"fmt"
 	"net/netip"
+	"time"
 
 	"github.com/kaidstor/home-kai/internal/api"
 	"github.com/kaidstor/home-kai/internal/coordinator/store"
@@ -16,8 +17,9 @@ const KeepaliveSec = 25
 // buildHosts derives a stable name→overlay-IP list for every device. Names
 // are sanitized to DNS labels; duplicates get -2, -3, … in enrollment order.
 func buildHosts(nodes []store.Node, statics []store.StaticPeer) []api.HostEntry {
-	used := map[string]bool{}
-	var out []api.HostEntry
+	total := len(nodes) + len(statics)
+	used := make(map[string]bool, total)
+	out := make([]api.HostEntry, 0, total)
 	add := func(name, ip string) {
 		base := sanitizeHostLabel(name)
 		label := base
@@ -33,7 +35,7 @@ func buildHosts(nodes []store.Node, statics []store.StaticPeer) []api.HostEntry 
 	for _, p := range statics {
 		add(p.Name, p.OverlayIP)
 	}
-	return out
+	return out[:len(out):len(out)]
 }
 
 // sanitizeHostLabel slugs a device name into a DNS label, falling back to
@@ -168,6 +170,219 @@ func BuildNetmap(self store.Node, nodes []store.Node, statics []store.StaticPeer
 			Candidates:   candidates[n.ID],
 			LockSig:      n.LockSig,
 		})
+	}
+	return nm, nil
+}
+
+type netmapSnapshot struct {
+	version            int64
+	approvedNodes      []store.Node
+	nodeByID           map[string]store.Node
+	hub                *store.Node
+	staticPeers        []store.StaticPeer
+	hosts              []api.HostEntry
+	publishes          []api.Publish
+	lockPub            string
+	lockActive         bool
+	endpointsByNode    map[string][]store.Endpoint
+	compiledPolicies   []compiledPolicy
+	anyPolicyEnabled   bool
+	enabledRoutesCount int
+}
+
+func compileNetmapSnapshot(raw store.NetmapSnapshot) *netmapSnapshot {
+	approvedNodes := make([]store.Node, 0, len(raw.Nodes))
+	nodeByID := make(map[string]store.Node, len(raw.Nodes))
+	enabledRoutesCount := 0
+	for _, n := range raw.Nodes {
+		nodeByID[n.ID] = n
+		if n.Approved {
+			approvedNodes = append(approvedNodes, n)
+			enabledRoutesCount += len(n.RoutesEnabled)
+		}
+	}
+	var hub *store.Node
+	for i := range approvedNodes {
+		if approvedNodes[i].Role == string(api.RoleHub) {
+			hub = &approvedNodes[i]
+			break
+		}
+	}
+	var publishes []api.Publish
+	if len(raw.Publishes) > 0 {
+		publishes = make([]api.Publish, len(raw.Publishes))
+		for i, p := range raw.Publishes {
+			publishes[i] = api.Publish{
+				ID: p.ID, Name: p.Name, ListenPort: p.ListenPort, Target: p.Target,
+			}
+		}
+		publishes = publishes[:len(publishes):len(publishes)]
+	}
+	compiled := compilePolicies(approvedNodes, raw.StaticPeers, raw.Policies)
+	return &netmapSnapshot{
+		version:            raw.Version,
+		approvedNodes:      approvedNodes[:len(approvedNodes):len(approvedNodes)],
+		nodeByID:           nodeByID,
+		hub:                hub,
+		staticPeers:        raw.StaticPeers[:len(raw.StaticPeers):len(raw.StaticPeers)],
+		hosts:              buildHosts(approvedNodes, raw.StaticPeers),
+		publishes:          publishes,
+		lockPub:            raw.LockPubKey,
+		lockActive:         raw.LockActive,
+		endpointsByNode:    raw.Endpoints,
+		compiledPolicies:   compiled,
+		anyPolicyEnabled:   len(compiled) > 0,
+		enabledRoutesCount: enabledRoutesCount,
+	}
+}
+
+// Evaluated per build against now so endpointFreshness is never frozen in the snapshot.
+func freshCandidates(list []store.Endpoint, now time.Time) []string {
+	if len(list) == 0 {
+		return nil
+	}
+	count := 0
+	for _, e := range list {
+		if now.Sub(e.UpdatedAt) <= endpointFreshness {
+			count++
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	out := make([]string, 0, count)
+	for _, e := range list {
+		if e.Kind == "local" && now.Sub(e.UpdatedAt) <= endpointFreshness {
+			out = append(out, e.Addr)
+		}
+	}
+	for _, e := range list {
+		if e.Kind != "local" && now.Sub(e.UpdatedAt) <= endpointFreshness {
+			out = append(out, e.Addr)
+		}
+	}
+	return out
+}
+
+func buildNetmapFromSnapshot(self store.Node, snap *netmapSnapshot, cidr netip.Prefix, hubEndpoint string, mtu int, now time.Time) (api.Netmap, error) {
+	lockPub := ""
+	if snap.lockActive {
+		lockPub = snap.lockPub
+	}
+	nm := api.Netmap{
+		Version: snap.version,
+		Self: api.NetmapSelf{
+			NodeID:        self.ID,
+			Role:          api.NodeRole(self.Role),
+			OverlayIP:     self.OverlayIP,
+			OverlayCIDR:   cidr.String(),
+			DNSName:       self.DNSName,
+			MTU:           mtu,
+			LockPublicKey: lockPub,
+		},
+		Hosts: snap.hosts,
+	}
+
+	switch {
+	case self.IsKKTun():
+	case self.Role == string(api.RoleHub):
+		if capPeers := len(snap.approvedNodes) - 1 + len(snap.staticPeers); capPeers > 0 {
+			nm.Peers = make([]api.Peer, 0, capPeers)
+		}
+		for _, n := range snap.approvedNodes {
+			if n.ID == self.ID || n.IsKKTun() {
+				continue
+			}
+			var allowed []string
+			if len(n.RoutesEnabled) == 0 {
+				allowed = []string{n.OverlayIP + "/32"}
+			} else {
+				allowed = make([]string, 1+len(n.RoutesEnabled))
+				allowed[0] = n.OverlayIP + "/32"
+				copy(allowed[1:], n.RoutesEnabled)
+			}
+			nm.Peers = append(nm.Peers, api.Peer{
+				NodeID:      n.ID,
+				Hostname:    n.Name,
+				Role:        api.NodeRole(n.Role),
+				DNSName:     n.DNSName,
+				OverlayIP:   n.OverlayIP,
+				WGPublicKey: n.WGPubKey,
+				AllowedIPs:  allowed,
+				LockSig:     n.LockSig,
+			})
+		}
+		for _, p := range snap.staticPeers {
+			nm.Peers = append(nm.Peers, api.Peer{
+				NodeID:      p.ID,
+				Hostname:    p.Name,
+				Role:        api.RoleNode,
+				DNSName:     p.DNSName,
+				OverlayIP:   p.OverlayIP,
+				WGPublicKey: p.WGPubKey,
+				AllowedIPs:  []string{p.OverlayIP + "/32"},
+				LockSig:     p.LockSig,
+			})
+		}
+		nm.Publishes = snap.publishes
+	default:
+		hub := snap.hub
+		if hub == nil {
+			return api.Netmap{}, fmt.Errorf("netmap: no hub node registered")
+		}
+		hubAllowed := make([]string, 1, 1+snap.enabledRoutesCount)
+		hubAllowed[0] = cidr.Masked().String()
+		if snap.enabledRoutesCount > 0 {
+			for _, n := range snap.approvedNodes {
+				if n.ID == self.ID {
+					continue
+				}
+				hubAllowed = append(hubAllowed, n.RoutesEnabled...)
+			}
+		}
+		if capPeers := len(snap.approvedNodes) - 1; capPeers > 0 {
+			nm.Peers = make([]api.Peer, 0, capPeers)
+		}
+		nm.Peers = append(nm.Peers, api.Peer{
+			NodeID:       hub.ID,
+			Hostname:     hub.Name,
+			Role:         api.RoleHub,
+			DNSName:      hub.DNSName,
+			OverlayIP:    hub.OverlayIP,
+			WGPublicKey:  hub.WGPubKey,
+			Endpoint:     hubEndpoint,
+			AllowedIPs:   hubAllowed,
+			KeepaliveSec: KeepaliveSec,
+			LockSig:      hub.LockSig,
+		})
+		allowCandidates := !snap.anyPolicyEnabled || filterCapable(self)
+		for _, n := range snap.approvedNodes {
+			if n.IsKKTun() || n.ID == self.ID || n.Role == string(api.RoleHub) {
+				continue
+			}
+			var cands []string
+			if allowCandidates && (!snap.anyPolicyEnabled || filterCapable(n)) {
+				cands = freshCandidates(snap.endpointsByNode[n.ID], now)
+			}
+			nm.Peers = append(nm.Peers, api.Peer{
+				NodeID:       n.ID,
+				Hostname:     n.Name,
+				Role:         api.NodeRole(n.Role),
+				DNSName:      n.DNSName,
+				OverlayIP:    n.OverlayIP,
+				WGPublicKey:  n.WGPubKey,
+				AllowedIPs:   []string{n.OverlayIP + "/32"},
+				KeepaliveSec: KeepaliveSec,
+				Candidates:   cands,
+				LockSig:      n.LockSig,
+			})
+		}
+	}
+
+	if snap.anyPolicyEnabled {
+		nm.Self.FilterEnabled = true
+		nm.FilterRules = computeFilterRulesCompiled(self, snap.compiledPolicies)
+		nm.ForwardRules = computeForwardRulesCompiled(self, snap.approvedNodes, snap.staticPeers, snap.compiledPolicies)
 	}
 	return nm, nil
 }

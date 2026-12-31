@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -217,11 +218,167 @@ func (s *Store) NetmapVersion() (int64, error) {
 }
 
 func (s *Store) BumpNetmapVersion() (int64, error) {
-	_, err := s.db.Exec(`UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'netmap_version'`)
+	var v int64
+	err := s.db.QueryRow(`UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'netmap_version' RETURNING CAST(value AS INTEGER)`).Scan(&v)
+	return v, err
+}
+
+type NetmapSnapshot struct {
+	Version     int64
+	Nodes       []Node
+	StaticPeers []StaticPeer
+	Endpoints   map[string][]Endpoint
+	Publishes   []Publish
+	Policies    []Policy
+	LockPubKey  string
+	LockActive  bool
+}
+
+func (s *Store) LoadNetmapSnapshot() (NetmapSnapshot, error) {
+	tx, err := s.db.Begin()
 	if err != nil {
-		return 0, err
+		return NetmapSnapshot{}, err
 	}
-	return s.NetmapVersion()
+	defer tx.Rollback()
+
+	var snap NetmapSnapshot
+
+	rows, err := tx.Query(`SELECT key, value FROM meta WHERE key IN ('netmap_version', 'lock_pubkey', 'lock_active')`)
+	if err != nil {
+		return NetmapSnapshot{}, err
+	}
+	var hasVersion bool
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			rows.Close()
+			return NetmapSnapshot{}, err
+		}
+		switch k {
+		case "netmap_version":
+			ver, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				rows.Close()
+				return NetmapSnapshot{}, fmt.Errorf("store: parse netmap_version %q: %w", v, err)
+			}
+			snap.Version = ver
+			hasVersion = true
+		case "lock_pubkey":
+			snap.LockPubKey = v
+		case "lock_active":
+			snap.LockActive = v == "1"
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return NetmapSnapshot{}, err
+	}
+	rows.Close()
+	if !hasVersion {
+		return NetmapSnapshot{}, sql.ErrNoRows
+	}
+
+	// Do not reuse nodeCols here: auth_secret_hash must not enter the cached snapshot.
+	rows, err = tx.Query(`SELECT id, name, os, arch, role, wg_pubkey, wg_listen_port, overlay_ip, dns_name, created_at, last_seen, routes_advertised, routes_enabled, lock_sig, approved, tags FROM nodes ORDER BY created_at`)
+	if err != nil {
+		return NetmapSnapshot{}, err
+	}
+	for rows.Next() {
+		var n Node
+		var adv, en, tags string
+		if err := rows.Scan(&n.ID, &n.Name, &n.OS, &n.Arch, &n.Role, &n.WGPubKey, &n.WGListenPort,
+			&n.OverlayIP, &n.DNSName, &n.CreatedAt, &n.LastSeen, &adv, &en, &n.LockSig, &n.Approved, &tags); err != nil {
+			rows.Close()
+			return NetmapSnapshot{}, err
+		}
+		n.RoutesAdvertised, n.RoutesEnabled, n.Tags = text.SplitCSV(adv), text.SplitCSV(en), text.SplitCSV(tags)
+		snap.Nodes = append(snap.Nodes, n)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return NetmapSnapshot{}, err
+	}
+	rows.Close()
+
+	// Do not reuse staticPeerCols here: wg_privkey must not enter the cached snapshot.
+	rows, err = tx.Query(`SELECT id, name, wg_pubkey, overlay_ip, dns_name, created_at, lock_sig, tags FROM static_peers ORDER BY created_at`)
+	if err != nil {
+		return NetmapSnapshot{}, err
+	}
+	for rows.Next() {
+		var p StaticPeer
+		var tags string
+		if err := rows.Scan(&p.ID, &p.Name, &p.WGPubKey, &p.OverlayIP, &p.DNSName, &p.CreatedAt, &p.LockSig, &tags); err != nil {
+			rows.Close()
+			return NetmapSnapshot{}, err
+		}
+		p.Tags = text.SplitCSV(tags)
+		snap.StaticPeers = append(snap.StaticPeers, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return NetmapSnapshot{}, err
+	}
+	rows.Close()
+
+	rows, err = tx.Query(`SELECT node_id, kind, addr, updated_at FROM endpoints`)
+	if err != nil {
+		return NetmapSnapshot{}, err
+	}
+	snap.Endpoints = map[string][]Endpoint{}
+	for rows.Next() {
+		var e Endpoint
+		if err := rows.Scan(&e.NodeID, &e.Kind, &e.Addr, &e.UpdatedAt); err != nil {
+			rows.Close()
+			return NetmapSnapshot{}, err
+		}
+		snap.Endpoints[e.NodeID] = append(snap.Endpoints[e.NodeID], e)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return NetmapSnapshot{}, err
+	}
+	rows.Close()
+
+	rows, err = tx.Query(`SELECT id, name, listen_port, target, created_at FROM publishes ORDER BY listen_port`)
+	if err != nil {
+		return NetmapSnapshot{}, err
+	}
+	for rows.Next() {
+		var p Publish
+		if err := rows.Scan(&p.ID, &p.Name, &p.ListenPort, &p.Target, &p.CreatedAt); err != nil {
+			rows.Close()
+			return NetmapSnapshot{}, err
+		}
+		snap.Publishes = append(snap.Publishes, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return NetmapSnapshot{}, err
+	}
+	rows.Close()
+
+	rows, err = tx.Query(`SELECT id, name, src_tags, dst_tags, protocol, ports, enabled, created_at FROM policies ORDER BY created_at`)
+	if err != nil {
+		return NetmapSnapshot{}, err
+	}
+	for rows.Next() {
+		var p Policy
+		var src, dst, ports string
+		if err := rows.Scan(&p.ID, &p.Name, &src, &dst, &p.Protocol, &ports, &p.Enabled, &p.CreatedAt); err != nil {
+			rows.Close()
+			return NetmapSnapshot{}, err
+		}
+		p.SrcTags, p.DstTags, p.Ports = text.SplitCSV(src), text.SplitCSV(dst), text.SplitCSV(ports)
+		snap.Policies = append(snap.Policies, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return NetmapSnapshot{}, err
+	}
+	rows.Close()
+
+	return snap, nil
 }
 
 // --- enroll tokens (only the hash is stored) ---
@@ -728,13 +885,13 @@ type EndpointUpdate struct {
 	Addrs  []string
 }
 
-func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, freshness time.Duration) (bool, error) {
+func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, freshness time.Duration) (changed, refreshed bool, err error) {
 	if len(updates) == 0 {
-		return false, nil
+		return false, false, nil
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer tx.Rollback()
 
@@ -752,7 +909,7 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 		u := updates[0]
 		rows, err := tx.Query(`SELECT addr, updated_at FROM endpoints WHERE node_id = ? AND kind = ?`, u.NodeID, u.Kind)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		st := &epState{addrs: map[string]struct{}{}}
 		for rows.Next() {
@@ -760,7 +917,7 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 			var ts time.Time
 			if err := rows.Scan(&addr, &ts); err != nil {
 				rows.Close()
-				return false, err
+				return false, false, err
 			}
 			st.addrs[addr] = struct{}{}
 			if st.minUpdated.IsZero() || ts.Before(st.minUpdated) {
@@ -769,7 +926,7 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return false, err
+			return false, false, err
 		}
 		if len(st.addrs) > 0 {
 			existing[epKey{u.NodeID, u.Kind}] = st
@@ -777,14 +934,14 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 	} else {
 		rows, err := tx.Query(`SELECT node_id, kind, addr, updated_at FROM endpoints`)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		for rows.Next() {
 			var nodeID, kind, addr string
 			var ts time.Time
 			if err := rows.Scan(&nodeID, &kind, &addr, &ts); err != nil {
 				rows.Close()
-				return false, err
+				return false, false, err
 			}
 			k := epKey{nodeID, kind}
 			st := existing[k]
@@ -799,12 +956,11 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return false, err
+			return false, false, err
 		}
 	}
 
 	nowUTC := now.UTC()
-	changed := false
 	for _, u := range updates {
 		want := make(map[string]struct{}, len(u.Addrs))
 		unique := make([]string, 0, len(u.Addrs))
@@ -841,9 +997,10 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 			// refresh updated_at without reporting changed=true.
 			if freshness <= 0 {
 				if _, err := tx.Exec(`UPDATE endpoints SET updated_at = ? WHERE node_id = ? AND kind = ?`, nowUTC, u.NodeID, u.Kind); err != nil {
-					return false, err
+					return false, false, err
 				}
 				cur.minUpdated = nowUTC
+				refreshed = true
 				continue
 			}
 			age := nowUTC.Sub(cur.minUpdated)
@@ -851,9 +1008,10 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 				continue
 			}
 			if _, err := tx.Exec(`UPDATE endpoints SET updated_at = ? WHERE node_id = ? AND kind = ?`, nowUTC, u.NodeID, u.Kind); err != nil {
-				return false, err
+				return false, false, err
 			}
 			cur.minUpdated = nowUTC
+			refreshed = true
 			if age >= freshness {
 				changed = true
 			}
@@ -863,7 +1021,7 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 		changed = true
 		if len(oldAddrs) > 0 {
 			if _, err := tx.Exec(`DELETE FROM endpoints WHERE node_id = ? AND kind = ?`, u.NodeID, u.Kind); err != nil {
-				return false, err
+				return false, false, err
 			}
 		}
 		if len(unique) > 0 {
@@ -875,7 +1033,7 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 			}
 			if _, err := tx.Exec(`INSERT INTO endpoints (node_id, kind, addr, updated_at) VALUES `+
 				strings.Join(placeholders, ", "), args...); err != nil {
-				return false, err
+				return false, false, err
 			}
 			existing[k] = &epState{addrs: want, minUpdated: nowUTC}
 		} else {
@@ -883,14 +1041,15 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 		}
 	}
 
-	return changed, tx.Commit()
+	return changed, refreshed, tx.Commit()
 }
 
 // ReplaceEndpoints swaps all endpoints of the given kind for a node and
 // reports whether the address set actually changed (the timestamps are
 // refreshed either way — freshness feeds M3 candidate filtering).
 func (s *Store) ReplaceEndpoints(nodeID, kind string, addrs []string, now time.Time) (bool, error) {
-	return s.ReplaceEndpointsBatch([]EndpointUpdate{{NodeID: nodeID, Kind: kind, Addrs: addrs}}, now, 0)
+	changed, _, err := s.ReplaceEndpointsBatch([]EndpointUpdate{{NodeID: nodeID, Kind: kind, Addrs: addrs}}, now, 0)
+	return changed, err
 }
 
 func (s *Store) EndpointsByNode() (map[string][]Endpoint, error) {

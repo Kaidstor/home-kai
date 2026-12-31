@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -78,13 +79,28 @@ func normalizePorts(ports []string) ([]string, error) {
 }
 
 func intersects(a, b []string) bool {
-	set := map[string]bool{}
-	for _, x := range a {
-		set[x] = true
+	if len(a) == 0 || len(b) == 0 {
+		return false
 	}
-	for _, y := range b {
-		if set[y] {
-			return true
+	if len(a) > 8 && len(b) > 8 && slices.IsSorted(a) && slices.IsSorted(b) {
+		i, j := 0, 0
+		for i < len(a) && j < len(b) {
+			if a[i] == b[j] {
+				return true
+			}
+			if a[i] < b[j] {
+				i++
+			} else {
+				j++
+			}
+		}
+		return false
+	}
+	for _, x := range a {
+		for _, y := range b {
+			if x == y {
+				return true
+			}
 		}
 	}
 	return false
@@ -106,8 +122,13 @@ type aclDev struct {
 	tags []string
 }
 
+type compiledPolicy struct {
+	policy         store.Policy
+	matchedSources []string // sorted source CIDRs matching policy.SrcTags
+}
+
 func aclSources(nodes []store.Node, statics []store.StaticPeer) []aclDev {
-	var out []aclDev
+	out := make([]aclDev, 0, len(nodes)+len(statics))
 	for _, n := range nodes {
 		out = append(out, aclDev{n.OverlayIP + "/32", n.Tags})
 	}
@@ -117,20 +138,62 @@ func aclSources(nodes []store.Node, statics []store.StaticPeer) []aclDev {
 	return out
 }
 
-// policySources collects the source CIDRs one enabled policy grants access
-// from, excluding the destination itself (a device never needs a rule to
-// reach itself).
-func policySources(pol store.Policy, sources []aclDev, dstCIDR string) []string {
-	var out []string
-	for _, s := range sources {
-		if s.cidr == dstCIDR {
-			continue
-		}
-		if matchTag(pol.SrcTags, s.tags) {
-			out = append(out, s.cidr)
+func compilePolicies(nodes []store.Node, statics []store.StaticPeer, policies []store.Policy) []compiledPolicy {
+	enabledCount := 0
+	for _, pol := range policies {
+		if pol.Enabled {
+			enabledCount++
 		}
 	}
-	sort.Strings(out)
+	if enabledCount == 0 {
+		return nil
+	}
+	sources := aclSources(nodes, statics)
+	compiled := make([]compiledPolicy, 0, enabledCount)
+	for _, pol := range policies {
+		if !pol.Enabled {
+			continue
+		}
+		var matched []string
+		for _, s := range sources {
+			if matchTag(pol.SrcTags, s.tags) {
+				matched = append(matched, s.cidr)
+			}
+		}
+		sort.Strings(matched)
+		compiled = append(compiled, compiledPolicy{
+			policy:         pol,
+			matchedSources: matched[:len(matched):len(matched)],
+		})
+	}
+	return compiled
+}
+
+// Capacity-clipped view when exclude is absent prevents callers from mutating
+// the shared matchedSources backing array via append.
+func withoutCIDR(sorted []string, exclude string) []string {
+	idx, found := slices.BinarySearch(sorted, exclude)
+	if !found {
+		if len(sorted) == 0 {
+			return nil
+		}
+		return sorted[:len(sorted):len(sorted)]
+	}
+	lo := idx
+	for lo > 0 && sorted[lo-1] == exclude {
+		lo--
+	}
+	hi := idx + 1
+	for hi < len(sorted) && sorted[hi] == exclude {
+		hi++
+	}
+	n := len(sorted) - (hi - lo)
+	if n == 0 {
+		return nil
+	}
+	out := make([]string, n)
+	copy(out, sorted[:lo])
+	copy(out[lo:], sorted[hi:])
 	return out
 }
 
@@ -138,17 +201,24 @@ func policySources(pol store.Policy, sources []aclDev, dstCIDR string) []string 
 // from the enabled policies. Returns nil when there are no policies (filter
 // stays off).
 func computeFilterRules(dst store.Node, nodes []store.Node, statics []store.StaticPeer, policies []store.Policy) []api.FilterRule {
-	sources := aclSources(nodes, statics)
+	return computeFilterRulesCompiled(dst, compilePolicies(nodes, statics, policies))
+}
+
+func computeFilterRulesCompiled(dst store.Node, compiled []compiledPolicy) []api.FilterRule {
+	if len(compiled) == 0 {
+		return nil
+	}
+	dstCIDR := dst.OverlayIP + "/32"
 	var rules []api.FilterRule
-	for _, pol := range policies {
-		if !pol.Enabled || !matchTag(pol.DstTags, dst.Tags) {
+	for _, cp := range compiled {
+		if !matchTag(cp.policy.DstTags, dst.Tags) {
 			continue
 		}
-		srcCIDRs := policySources(pol, sources, dst.OverlayIP+"/32")
+		srcCIDRs := withoutCIDR(cp.matchedSources, dstCIDR)
 		if len(srcCIDRs) == 0 {
 			continue
 		}
-		rules = append(rules, api.FilterRule{SrcCIDRs: srcCIDRs, Protocol: pol.Protocol, Ports: pol.Ports})
+		rules = append(rules, api.FilterRule{SrcCIDRs: srcCIDRs, Protocol: cp.policy.Protocol, Ports: cp.policy.Ports})
 	}
 	return rules
 }
@@ -160,8 +230,16 @@ func computeFilterRules(dst store.Node, nodes []store.Node, statics []store.Stat
 // are still listed on the hub — relayed traffic is then checked twice, which
 // keeps the semantics identical on both paths.
 func computeForwardRules(self store.Node, nodes []store.Node, statics []store.StaticPeer, policies []store.Policy) []api.ForwardRule {
+	return computeForwardRulesCompiled(self, nodes, statics, compilePolicies(nodes, statics, policies))
+}
+
+func computeForwardRulesCompiled(self store.Node, nodes []store.Node, statics []store.StaticPeer, compiled []compiledPolicy) []api.ForwardRule {
+	if len(compiled) == 0 {
+		return nil
+	}
 	var dsts []aclDev
 	if self.Role == string(api.RoleHub) {
+		dsts = make([]aclDev, 0, len(nodes)+len(statics)+len(self.RoutesEnabled))
 		for _, n := range nodes {
 			if n.ID == self.ID {
 				continue // traffic to the hub itself goes through its INPUT filter
@@ -174,44 +252,76 @@ func computeForwardRules(self store.Node, nodes []store.Node, statics []store.St
 		for _, p := range statics {
 			dsts = append(dsts, aclDev{p.OverlayIP + "/32", p.Tags})
 		}
+	} else if len(self.RoutesEnabled) > 0 {
+		dsts = make([]aclDev, 0, len(self.RoutesEnabled))
 	}
 	// Own enabled subnets: the advertising node forwards into them (this also
 	// covers a hub that is a subnet router itself).
 	for _, rt := range self.RoutesEnabled {
 		dsts = append(dsts, aclDev{rt, self.Tags})
 	}
+	if len(dsts) == 0 {
+		return nil
+	}
 
-	sources := aclSources(nodes, statics)
 	var rules []api.ForwardRule
-	for _, pol := range policies {
-		if !pol.Enabled {
+	for _, cp := range compiled {
+		matched := cp.matchedSources
+		if len(matched) == 0 {
 			continue
 		}
-		// Group destinations sharing the same source set into one rule: for a
-		// given policy the set only differs by the self-exclusion.
-		bySrc := map[string][]string{}
-		var order []string
+		pol := cp.policy
+		// For a fixed policy, srcs(dst) is either matched (when dst.cidr is
+		// absent) or matched\{dst.cidr}, so the excluded CIDR alone identifies
+		// the group without joining/splitting source lists.
+		fullIdx := -1
+		var exclGroup map[string]int
+		policyRulesStart := len(rules)
+
 		for _, dst := range dsts {
 			if !matchTag(pol.DstTags, dst.tags) {
 				continue
 			}
-			srcs := policySources(pol, sources, dst.cidr)
+			_, inMatched := slices.BinarySearch(matched, dst.cidr)
+			if !inMatched {
+				if fullIdx == -1 {
+					fullIdx = len(rules)
+					rules = append(rules, api.ForwardRule{
+						SrcCIDRs: matched[:len(matched):len(matched)],
+						DstCIDRs: []string{dst.cidr},
+						Protocol: pol.Protocol,
+						Ports:    pol.Ports,
+					})
+				} else {
+					rules[fullIdx].DstCIDRs = append(rules[fullIdx].DstCIDRs, dst.cidr)
+				}
+				continue
+			}
+			if exclGroup != nil {
+				if idx, ok := exclGroup[dst.cidr]; ok {
+					rules[idx].DstCIDRs = append(rules[idx].DstCIDRs, dst.cidr)
+					continue
+				}
+			}
+			srcs := withoutCIDR(matched, dst.cidr)
 			if len(srcs) == 0 {
 				continue
 			}
-			key := strings.Join(srcs, ",")
-			if _, seen := bySrc[key]; !seen {
-				order = append(order, key)
+			if exclGroup == nil {
+				exclGroup = make(map[string]int)
 			}
-			bySrc[key] = append(bySrc[key], dst.cidr)
-		}
-		for _, key := range order {
-			dstCIDRs := bySrc[key]
-			sort.Strings(dstCIDRs)
+			exclGroup[dst.cidr] = len(rules)
 			rules = append(rules, api.ForwardRule{
-				SrcCIDRs: strings.Split(key, ","), DstCIDRs: dstCIDRs,
-				Protocol: pol.Protocol, Ports: pol.Ports,
+				SrcCIDRs: srcs,
+				DstCIDRs: []string{dst.cidr},
+				Protocol: pol.Protocol,
+				Ports:    pol.Ports,
 			})
+		}
+		for i := policyRulesStart; i < len(rules); i++ {
+			if len(rules[i].DstCIDRs) > 1 {
+				sort.Strings(rules[i].DstCIDRs)
+			}
 		}
 	}
 	return rules
