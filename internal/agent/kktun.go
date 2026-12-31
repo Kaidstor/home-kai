@@ -14,6 +14,7 @@ import (
 )
 
 const (
+	kktunQueueCapacity   = 256
 	kktunBatchMaxBytes   = 32 * 1024
 	kktunBatchMaxPackets = 32
 )
@@ -61,7 +62,7 @@ func (a *Agent) runKKTun(ctx context.Context, ip netip.Addr) error {
 	go func() { defer close(syncDone); a.syncLoop(ctx) }()
 	go a.certificateLoop(ctx)
 	pool := &sync.Pool{}
-	packets := make(chan *[]byte, 128)
+	packets := make(chan *[]byte, kktunQueueCapacity)
 	failed := make(chan error, 1)
 	go func() {
 		buf := make([]byte, a.st.MTU+1)
