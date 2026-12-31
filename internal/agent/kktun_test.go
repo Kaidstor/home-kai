@@ -149,7 +149,19 @@ func TestRunKKTunRestoresCachedHostsOn304(t *testing.T) {
 	}
 }
 
+type signalWriter struct {
+	once   sync.Once
+	signal chan struct{}
+}
+
+func (s *signalWriter) Write(p []byte) (int, error) {
+	s.once.Do(func() { close(s.signal) })
+	return len(p), nil
+}
+
 func TestStreamIPDrainsStaleQueueBeforeConnect(t *testing.T) {
+	ip := netip.MustParseAddr("100.87.0.130")
+	dst := netip.MustParseAddr("100.87.0.2")
 	connectEntered := make(chan struct{})
 	releaseConnect := make(chan struct{})
 	received := make(chan byte, 8)
@@ -160,6 +172,10 @@ func TestStreamIPDrainsStaleQueueBeforeConnect(t *testing.T) {
 		w.Header().Set(kktun.Header, "1")
 		w.WriteHeader(http.StatusOK)
 		rc := http.NewResponseController(w)
+		_ = rc.Flush()
+		// Send one downlink packet after 200 OK so the test observes streamIP
+		// reaching Receive (after drainStale and connected=true) via an event.
+		_, _ = w.Write(kktun.Frame(makeAgentIPv4(24, dst, ip, 0x55)))
 		_ = rc.Flush()
 		_ = kktun.Receive(r.Body, 1420, func(p []byte) error {
 			received <- p[20]
@@ -180,8 +196,6 @@ func TestStreamIPDrainsStaleQueueBeforeConnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ip := netip.MustParseAddr("100.87.0.130")
-	dst := netip.MustParseAddr("100.87.0.2")
 	st := &State{
 		Transport:      "kktun",
 		CoordinatorURL: srv.URL,
@@ -204,27 +218,38 @@ func TestStreamIPDrainsStaleQueueBeforeConnect(t *testing.T) {
 		packets <- &p
 	}
 
+	connected := make(chan struct{})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- a.streamIP(ctx, cert, packets, pool, io.Discard, ip)
+		done <- a.streamIP(ctx, cert, packets, pool, &signalWriter{signal: connected}, ip)
 	}()
 
-	<-connectEntered
+	select {
+	case <-connectEntered:
+	case err := <-done:
+		t.Fatalf("streamIP exited before CONNECT: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for CONNECT request")
+	}
 	if a.connected.Load() {
 		t.Fatal("agent marked connected before CONNECT 200")
 	}
 	close(releaseConnect)
 
-	fresh := makeAgentIPv4(24, ip, dst, 0x99)
-	for !a.connected.Load() {
-		select {
-		case err := <-done:
-			t.Fatalf("streamIP exited early: %v", err)
-		default:
-		}
+	select {
+	case <-connected:
+	case err := <-done:
+		t.Fatalf("streamIP exited early: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for KKTun stream connect")
 	}
+	if !a.connected.Load() {
+		t.Fatal("agent not marked connected after CONNECT 200")
+	}
+
+	fresh := makeAgentIPv4(24, ip, dst, 0x99)
 	packets <- &fresh
 
 	select {
@@ -236,7 +261,11 @@ func TestStreamIPDrainsStaleQueueBeforeConnect(t *testing.T) {
 		t.Fatal("timed out waiting for fresh packet")
 	}
 	cancel()
-	<-done
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for streamIP shutdown")
+	}
 }
 
 type gatedWriter struct {
