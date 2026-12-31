@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -30,7 +31,26 @@ type Timeweb struct {
 }
 
 func NewTimeweb(zone, token string) *Timeweb {
-	return &Timeweb{Zone: zone, Token: token, HTTP: &http.Client{Timeout: 15 * time.Second}}
+	return &Timeweb{
+		Zone:  zone,
+		Token: token,
+		HTTP: &http.Client{
+			Transport: &http.Transport{
+				Proxy: http.ProxyFromEnvironment,
+				DialContext: (&net.Dialer{
+					Timeout:   15 * time.Second,
+					KeepAlive: 30 * time.Second,
+				}).DialContext,
+				ForceAttemptHTTP2:     true,
+				TLSHandshakeTimeout:   10 * time.Second,
+				IdleConnTimeout:       90 * time.Second,
+				MaxIdleConns:          16,
+				MaxIdleConnsPerHost:   8,
+				ExpectContinueTimeout: 1 * time.Second,
+			},
+			Timeout: 15 * time.Second,
+		},
+	}
 }
 
 type twRecord struct {
@@ -67,7 +87,10 @@ func (t *Timeweb) do(ctx context.Context, method, path string, body, out any) er
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+	}()
 	if resp.StatusCode == http.StatusNotFound {
 		return fmt.Errorf("%s %s: %w", method, path, errTwNotFound)
 	}

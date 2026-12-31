@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"time"
@@ -62,12 +63,28 @@ func New(baseURL, fingerprint, bearer string) (*Client, error) {
 			return nil
 		},
 	}
+	// Built explicitly instead of cloning http.DefaultTransport so Proxy stays
+	// nil (ignoring HTTPS_PROXY). tlsCfg is cloned so Transport's lazy HTTP/2
+	// NextProtos setup cannot race with ConnectIP cloning c.tlsConfig.
+	transport := &http.Transport{
+		TLSClientConfig: tlsCfg.Clone(),
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   10 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   8,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
 	return &Client{
 		baseURL:   baseURL,
 		tlsConfig: tlsCfg,
 		bearer:    bearer,
 		http: &http.Client{
-			Transport: &http.Transport{TLSClientConfig: tlsCfg},
+			Transport: transport,
 			// Above the coordinator's 55s long-poll hold.
 			Timeout: 70 * time.Second,
 		},
@@ -98,7 +115,10 @@ func (c *Client) Do(ctx context.Context, method, path string, in, out any) (int,
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+	}()
 	if resp.StatusCode == http.StatusNotModified {
 		return resp.StatusCode, nil
 	}
