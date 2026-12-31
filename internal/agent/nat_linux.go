@@ -24,10 +24,31 @@ func (r iptablesRule) run(op string) error {
 	return iptExec(append([]string{"-t", r.table, op, r.chain}, r.spec...)...)
 }
 
+var (
+	execIptables = func(args ...string) ([]byte, error) {
+		return exec.Command("iptables", args...).CombinedOutput()
+	}
+	execIptablesRestore = func(script string, args ...string) ([]byte, error) {
+		cmd := exec.Command("iptables-restore", args...)
+		cmd.Stdin = strings.NewReader(script)
+		return cmd.CombinedOutput()
+	}
+)
+
 func iptExec(args ...string) error {
-	out, err := exec.Command("iptables", args...).CombinedOutput()
+	full := append([]string{"--wait", "5"}, args...)
+	out, err := execIptables(full...)
 	if err != nil {
-		return fmt.Errorf("iptables %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("iptables %s: %w: %s", strings.Join(full, " "), err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func iptRestore(script string) error {
+	args := []string{"--noflush", "--wait", "5"}
+	out, err := execIptablesRestore(script, args...)
+	if err != nil {
+		return fmt.Errorf("iptables-restore %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -49,7 +70,7 @@ func (r iptablesRule) remove() {
 // before all docker-generated FORWARD rules and is the designated place for
 // user rules on docker hosts; plain FORWARD elsewhere.
 func forwardChain() string {
-	if exec.Command("iptables", "-t", "filter", "-nL", "DOCKER-USER").Run() == nil {
+	if iptExec("-t", "filter", "-nL", "DOCKER-USER") == nil {
 		return "DOCKER-USER"
 	}
 	return "FORWARD"
@@ -151,26 +172,50 @@ type chainHook struct {
 	spec   []string
 }
 
-// rebuildFilterChain (re)creates chain with the given rule bodies and makes
-// sure every hook exists (inserted on top of its parent). Disabled: hooks are
-// detached and the chain removed (open network).
-func rebuildFilterChain(chain string, hooks []chainHook, enabled bool, specs [][]string) error {
+func (a *Agent) applyFilter(enabled bool, input []api.FilterRule, forward []api.ForwardRule) error {
+	iface := a.dev.Name()
+	hooks := []chainHook{{"INPUT", []string{"-i", iface, "-j", filterChain}}}
+	chainNames := []string{filterChain}
+
+	// The forward leg exists only where this node forwards for others. A
+	// subnet router hooks every *advertised* route, while allow-rules are
+	// compiled for enabled ones only — an advertised-but-not-enabled route is
+	// then default-deny instead of open via the kai-subnet ACCEPT.
+	needForward := a.st.Role == api.RoleHub || len(a.st.AdvertiseRoutes) > 0
+	if needForward {
+		fwd := forwardChain()
+		if a.st.Role == api.RoleHub {
+			hooks = append(hooks, chainHook{fwd, []string{"-i", iface, "-o", iface, "-j", forwardFilterChain}})
+		}
+		for _, rt := range a.st.AdvertiseRoutes {
+			hooks = append(hooks, chainHook{fwd, []string{"-i", iface, "-d", rt, "-j", forwardFilterChain}})
+		}
+		chainNames = append(chainNames, forwardFilterChain)
+	}
+
 	if !enabled {
 		for _, h := range hooks {
 			iptablesRule{"filter", h.parent, h.spec}.remove()
 		}
-		_ = exec.Command("iptables", "-t", "filter", "-F", chain).Run()
-		_ = exec.Command("iptables", "-t", "filter", "-X", chain).Run()
+		for _, ch := range chainNames {
+			_ = iptExec("-t", "filter", "-F", ch)
+			_ = iptExec("-t", "filter", "-X", ch)
+		}
 		return nil
 	}
-	_ = exec.Command("iptables", "-t", "filter", "-N", chain).Run() // ignore "exists"
-	if err := iptExec("-t", "filter", "-F", chain); err != nil {
+
+	chains := []filterChainRestore{{name: filterChain, specs: filterChainSpecs(input)}}
+	if needForward {
+		chains = append(chains, filterChainRestore{name: forwardFilterChain, specs: forwardChainSpecs(forward)})
+	}
+	script, err := formatFilterRestore(chains)
+	if err != nil {
 		return err
 	}
-	for _, spec := range specs {
-		if err := iptExec(append([]string{"-t", "filter", "-A", chain}, spec...)...); err != nil {
-			return err
-		}
+	// Restore before touching hooks: a parse/kernel failure aborts the whole
+	// transaction and leaves existing rules and jump hooks intact.
+	if err := iptRestore(script); err != nil {
+		return err
 	}
 	for _, h := range hooks {
 		if err := (iptablesRule{"filter", h.parent, h.spec}).ensure(); err != nil {
@@ -178,30 +223,4 @@ func rebuildFilterChain(chain string, hooks []chainHook, enabled bool, specs [][
 		}
 	}
 	return nil
-}
-
-func (a *Agent) applyFilter(enabled bool, input []api.FilterRule, forward []api.ForwardRule) error {
-	iface := a.dev.Name()
-	err := rebuildFilterChain(filterChain,
-		[]chainHook{{"INPUT", []string{"-i", iface, "-j", filterChain}}},
-		enabled, filterChainSpecs(input))
-	if err != nil {
-		return err
-	}
-	// The forward leg exists only where this node forwards for others. A
-	// subnet router hooks every *advertised* route, while allow-rules are
-	// compiled for enabled ones only — an advertised-but-not-enabled route is
-	// then default-deny instead of open via the kai-subnet ACCEPT.
-	fwd := forwardChain()
-	var hooks []chainHook
-	if a.st.Role == api.RoleHub {
-		hooks = append(hooks, chainHook{fwd, []string{"-i", iface, "-o", iface, "-j", forwardFilterChain}})
-	}
-	for _, rt := range a.st.AdvertiseRoutes {
-		hooks = append(hooks, chainHook{fwd, []string{"-i", iface, "-d", rt, "-j", forwardFilterChain}})
-	}
-	if len(hooks) == 0 {
-		return nil
-	}
-	return rebuildFilterChain(forwardFilterChain, hooks, enabled, forwardChainSpecs(forward))
 }
