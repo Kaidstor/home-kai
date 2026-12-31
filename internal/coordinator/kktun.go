@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net/http"
@@ -165,6 +166,7 @@ func (s *Server) handleIP(w http.ResponseWriter, r *http.Request, node store.Nod
 		return
 	}
 	done := make(chan struct{})
+	allowedIP := ipFilter(s.cfg.OverlayCIDR, g.pool)
 	defer r.Body.Close()
 	go func() {
 		defer close(done)
@@ -173,7 +175,7 @@ func (s *Server) handleIP(w http.ResponseWriter, r *http.Request, node store.Nod
 			if !ok || src != ip {
 				return fmt.Errorf("invalid KKTun IP packet")
 			}
-			if !s.allowedIP(dst) || ip == dst {
+			if !allowedIP(dst) || ip == dst {
 				return nil
 			}
 			select {
@@ -205,7 +207,7 @@ func (s *Server) handleIP(w http.ResponseWriter, r *http.Request, node store.Nod
 			}
 		case pkt := <-session.queue:
 			src, _, ok := kktun.Addresses(pkt[2:])
-			if !ok || !s.allowedIP(src) {
+			if !ok || !allowedIP(src) {
 				continue
 			}
 			if rc.SetWriteDeadline(time.Now().Add(20*time.Second)) != nil {
@@ -221,11 +223,19 @@ func (s *Server) handleIP(w http.ResponseWriter, r *http.Request, node store.Nod
 	}
 }
 
-func (s *Server) allowedIP(ip netip.Addr) bool {
-	for _, p := range []netip.Prefix{s.cfg.OverlayCIDR, s.gateway.pool} {
-		if ip == p.Masked().Addr() || ip == broadcastAddr(p) {
+func ipv4Number(ip netip.Addr) uint32 {
+	b := ip.As4()
+	return binary.BigEndian.Uint32(b[:])
+}
+
+func ipFilter(overlay, pool netip.Prefix) func(netip.Addr) bool {
+	first, last := ipv4Number(overlay.Masked().Addr()), ipv4Number(broadcastAddr(overlay))
+	start, end := ipv4Number(pool.Masked().Addr()), ipv4Number(broadcastAddr(pool))
+	return func(ip netip.Addr) bool {
+		if !ip.Is4() {
 			return false
 		}
+		n := ipv4Number(ip)
+		return first < n && n < last && n != start && n != end
 	}
-	return s.cfg.OverlayCIDR.Contains(ip)
 }
