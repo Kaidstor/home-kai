@@ -71,38 +71,6 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Serialize enrollments: the hub-uniqueness check and the IP allocation
-	// are read-then-write over shared state.
-	s.enrollMu.Lock()
-	defer s.enrollMu.Unlock()
-
-	nodes, err := s.store.Nodes()
-	if err != nil {
-		s.errInternal(w, err)
-		return
-	}
-
-	var overlayIP netip.Addr
-	if req.Role == api.RoleHub {
-		for _, n := range nodes {
-			if n.Role == string(api.RoleHub) {
-				writeErr(w, http.StatusConflict, "a hub is already enrolled")
-				return
-			}
-		}
-		overlayIP = HubIP(s.cfg.OverlayCIDR)
-	} else {
-		if isIP {
-			overlayIP, err = s.allocateKKTunIP()
-		} else {
-			overlayIP, err = s.allocateIP()
-		}
-		if err != nil {
-			s.errInternal(w, err)
-			return
-		}
-	}
-
 	nodeID, err := randomHex(8)
 	if err != nil {
 		s.errInternal(w, err)
@@ -114,28 +82,96 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dnsName := s.ensureDNS(r.Context(), overlayIP.String())
-
-	now := time.Now()
 	// The hub is trusted implicitly (it is the admin's own VPS); only spokes
 	// wait for approval, and only when the mode is enabled.
 	approved := !s.cfg.RequireApproval || req.Role == api.RoleHub
-	node := store.Node{
-		ID: "n_" + nodeID, Name: req.Hostname, OS: req.OS, Arch: req.Arch, Role: string(req.Role),
-		WGPubKey: req.WGPublicKey, WGListenPort: req.WGListenPort,
-		OverlayIP: overlayIP.String(), DNSName: dnsName,
-		AuthSecretHash: sha256hex(authSecret), CreatedAt: now, LastSeen: now,
-		Approved: approved,
-	}
-	node, err = s.store.EnrollNode(sha256hex(tok), now, node)
-	if errors.Is(err, store.ErrNotFound) {
-		writeErr(w, http.StatusUnauthorized, "invalid, expired or already used enroll token")
+	var node store.Node
+	if ok := func() bool {
+		// Hold enrollMu only for hub check, IP allocation and atomic token+node write;
+		// external DNS calls must run after the lock is released and the token is verified.
+		s.enrollMu.Lock()
+		defer s.enrollMu.Unlock()
+
+		nodes, err := s.store.Nodes()
+		if err != nil {
+			s.errInternal(w, err)
+			return false
+		}
+
+		var overlayIP netip.Addr
+		if req.Role == api.RoleHub {
+			for _, n := range nodes {
+				if n.Role == string(api.RoleHub) {
+					writeErr(w, http.StatusConflict, "a hub is already enrolled")
+					return false
+				}
+			}
+			overlayIP = HubIP(s.cfg.OverlayCIDR)
+		} else {
+			if isIP {
+				overlayIP, err = s.allocateKKTunIP()
+			} else {
+				overlayIP, err = s.allocateIP()
+			}
+			if err != nil {
+				s.errInternal(w, err)
+				return false
+			}
+		}
+
+		now := time.Now()
+		enrolled, err := s.store.EnrollNode(sha256hex(tok), now, store.Node{
+			ID: "n_" + nodeID, Name: req.Hostname, OS: req.OS, Arch: req.Arch, Role: string(req.Role),
+			WGPubKey: req.WGPublicKey, WGListenPort: req.WGListenPort,
+			OverlayIP:      overlayIP.String(),
+			AuthSecretHash: sha256hex(authSecret), CreatedAt: now, LastSeen: now,
+			Approved: approved,
+		})
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusUnauthorized, "invalid, expired or already used enroll token")
+			return false
+		}
+		if err != nil {
+			s.errInternal(w, err)
+			return false
+		}
+		node = enrolled
+		return true
+	}(); !ok {
 		return
 	}
-	if err != nil {
-		s.errInternal(w, err)
-		return
+
+	dnsName := s.ensureDNS(r.Context(), node.OverlayIP)
+	if dnsName != "" {
+		err := s.store.SetNodeDNSName(node.ID, dnsName)
+		if errors.Is(err, store.ErrNotFound) {
+			s.cleanupOrphanDNS(r.Context(), dnsName)
+			cur, getErr := s.store.NodeByID(node.ID)
+			if errors.Is(getErr, store.ErrNotFound) {
+				writeErr(w, http.StatusConflict, "node was deleted during enrollment")
+				return
+			}
+			if getErr != nil {
+				s.errInternal(w, getErr)
+				return
+			}
+			dnsName = cur.DNSName
+		} else if err != nil {
+			s.cleanupOrphanDNS(r.Context(), dnsName)
+			s.log.Warn("enroll: save dns name failed", "id", node.ID, "fqdn", dnsName, "err", err)
+			dnsName = ""
+		}
+	} else if s.cfg.Domain != "" {
+		cur, getErr := s.store.NodeByID(node.ID)
+		if errors.Is(getErr, store.ErrNotFound) {
+			writeErr(w, http.StatusConflict, "node was deleted during enrollment")
+			return
+		}
+		if getErr == nil && cur.DNSName != "" {
+			dnsName = cur.DNSName
+		}
 	}
+
 	name := node.Name
 	version, err := s.bumpNetmap()
 	if err != nil {
@@ -352,38 +388,21 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, node store
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	now := time.Now()
-	needBump := false
-
-	eps := sanitizeEndpoints(rep.EndpointsLocal, s.cfg.OverlayCIDR, maxReportedEndpoints)
-	if len(eps) != len(rep.EndpointsLocal) {
-		s.log.Warn("status: dropped invalid local endpoints", "node", node.Name,
-			"reported", len(rep.EndpointsLocal), "kept", len(eps))
-	}
-	epChanged, err := s.store.ReplaceEndpoints(node.ID, "local", eps, now)
-	if err != nil {
-		s.errInternal(w, err)
-		return
-	}
-	needBump = needBump || epChanged
-
-	// Subnet router announcements. Advertising is remembered as-is; only the
-	// admin-enabled subset reaches netmaps, so a change here bumps the netmap
-	// only when it retracts a previously enabled route.
 	routes, err := normalizeRoutes(rep.AdvertisedRoutes, s.cfg.OverlayCIDR)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	advChanged, enabledChanged, err := s.store.SetAdvertisedRoutes(node.ID, routes)
-	if err != nil {
-		s.errInternal(w, err)
-		return
+
+	now := time.Now()
+	eps := sanitizeEndpoints(rep.EndpointsLocal, s.cfg.OverlayCIDR, maxReportedEndpoints)
+	if len(eps) != len(rep.EndpointsLocal) {
+		s.log.Warn("status: dropped invalid local endpoints", "node", node.Name,
+			"reported", len(rep.EndpointsLocal), "kept", len(eps))
 	}
-	if advChanged {
-		s.log.Info("advertised routes updated", "node", node.Name, "routes", routes)
-	}
-	needBump = needBump || enabledChanged
+
+	updates := make([]store.EndpointUpdate, 0, 1+len(rep.PeersObserved))
+	updates = append(updates, store.EndpointUpdate{NodeID: node.ID, Kind: "local", Addrs: eps})
 
 	// Observed endpoints come only from the hub (it terminates every tunnel).
 	if node.Role == string(api.RoleHub) && len(rep.PeersObserved) > 0 {
@@ -392,7 +411,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, node store
 			s.errInternal(w, err)
 			return
 		}
-		byKey := map[string]string{}
+		byKey := make(map[string]string, len(nodes))
 		for _, n := range nodes {
 			byKey[n.WGPubKey] = n.ID
 		}
@@ -405,18 +424,31 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, node store
 			if len(obs) == 0 {
 				continue
 			}
-			obsChanged, err := s.store.ReplaceEndpoints(id, "observed", obs, now)
-			if err != nil {
-				s.errInternal(w, err)
-				return
-			}
-			needBump = needBump || obsChanged
+			updates = append(updates, store.EndpointUpdate{NodeID: id, Kind: "observed", Addrs: obs})
 		}
+	}
+
+	epChanged, err := s.store.ReplaceEndpointsBatch(updates, now, endpointFreshness)
+	if err != nil {
+		s.errInternal(w, err)
+		return
+	}
+
+	// Subnet router announcements. Advertising is remembered as-is; only the
+	// admin-enabled subset reaches netmaps, so a change here bumps the netmap
+	// only when it retracts a previously enabled route.
+	advChanged, enabledChanged, err := s.store.SetAdvertisedRoutes(node.ID, routes)
+	if err != nil {
+		s.errInternal(w, err)
+		return
+	}
+	if advChanged {
+		s.log.Info("advertised routes updated", "node", node.Name, "routes", routes)
 	}
 
 	// Endpoint/route changes alter M3 candidates or subnet routing — wake the
 	// long-polls. Unchanged heartbeats (the common case) bump nothing.
-	if needBump {
+	if epChanged || enabledChanged {
 		if _, err := s.bumpNetmap(); err != nil {
 			s.errInternal(w, err)
 			return
@@ -622,14 +654,16 @@ func (s *Server) handleNodeDelete(w http.ResponseWriter, r *http.Request) {
 		s.errInternal(w, err)
 		return
 	}
+	// Bump before external DNS cleanup so agents and KKTun sessions revoke
+	// immediately instead of waiting on DNS provider latency.
+	if _, err := s.bumpNetmap(); err != nil {
+		s.errInternal(w, err)
+		return
+	}
 	if node.DNSName != "" {
 		if err := s.dns.DeleteA(r.Context(), node.DNSName); err != nil {
 			s.log.Warn("dns record deletion failed", "fqdn", node.DNSName, "err", err)
 		}
-	}
-	if _, err := s.bumpNetmap(); err != nil {
-		s.errInternal(w, err)
-		return
 	}
 	s.log.Info("node deleted", "id", node.ID, "name", node.Name)
 	s.logEvent(evNodeDelete, "admin", fmt.Sprintf("узел %s удалён", node.Name))

@@ -76,8 +76,8 @@ type Server struct {
 	mu     sync.Mutex
 	wakeCh chan struct{} // closed and replaced on every netmap bump
 
-	// enrollMu serializes enrollments: hub uniqueness and IP allocation are
-	// read-then-write checks over shared state.
+	// enrollMu serializes overlay IP allocation and inserts for nodes and
+	// static peers, plus hub-uniqueness checks (read-then-write over shared state).
 	enrollMu sync.Mutex
 
 	sessMu   sync.Mutex
@@ -336,6 +336,17 @@ func (s *Server) ensureDNS(ctx context.Context, ip string) string {
 	return fqdn
 }
 
+// cleanupOrphanDNS removes an A record that could not be persisted in SQLite.
+// WithoutCancel keeps the rollback alive if the caller's context was cancelled
+// right after EnsureA succeeded.
+func (s *Server) cleanupOrphanDNS(ctx context.Context, fqdn string) {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := s.dns.DeleteA(cctx, fqdn); err != nil {
+		s.log.Warn("orphan dns record cleanup failed", "fqdn", fqdn, "err", err)
+	}
+}
+
 // BackfillDNS assigns DNS names to devices that lack one — those enrolled
 // before a DNS provider was configured. Runs once per start; a failed device
 // is retried on the next restart (ensureDNS never blocks the caller).
@@ -354,7 +365,10 @@ func (s *Server) BackfillDNS(ctx context.Context) {
 				continue
 			}
 			if err := s.store.SetNodeDNSName(n.ID, fqdn); err != nil {
-				s.log.Warn("dns backfill: store update failed", "node", n.Name, "err", err)
+				s.cleanupOrphanDNS(ctx, fqdn)
+				if !errors.Is(err, store.ErrNotFound) {
+					s.log.Warn("dns backfill: store update failed", "node", n.Name, "err", err)
+				}
 				continue
 			}
 			s.log.Info("dns name backfilled", "node", n.Name, "fqdn", fqdn)
@@ -371,7 +385,10 @@ func (s *Server) BackfillDNS(ctx context.Context) {
 				continue
 			}
 			if err := s.store.SetStaticPeerDNSName(p.ID, fqdn); err != nil {
-				s.log.Warn("dns backfill: store update failed", "peer", p.Name, "err", err)
+				s.cleanupOrphanDNS(ctx, fqdn)
+				if !errors.Is(err, store.ErrNotFound) {
+					s.log.Warn("dns backfill: store update failed", "peer", p.Name, "err", err)
+				}
 				continue
 			}
 			s.log.Info("dns name backfilled", "peer", p.Name, "fqdn", fqdn)

@@ -39,13 +39,19 @@ func TestLockFlow(t *testing.T) {
 		t.Fatalf("status: %+v", st)
 	}
 
-	// A bad signature is rejected.
-	bad := api.LockSignRequest{Sigs: []api.LockSignature{{
-		Kind: st.Pending[0].Kind, ID: st.Pending[0].ID,
-		Sig: base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize)),
-	}}}
+	// A bad signature in a batch must reject the whole batch without storing earlier valid ones.
+	firstSig := ed25519.Sign(priv, api.LockMessage(st.Pending[0].WGPublicKey, st.Pending[0].OverlayIP))
+	bad := api.LockSignRequest{Sigs: []api.LockSignature{
+		{Kind: st.Pending[0].Kind, ID: st.Pending[0].ID, Sig: base64.StdEncoding.EncodeToString(firstSig)},
+		{Kind: st.Pending[1].Kind, ID: st.Pending[1].ID, Sig: base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))},
+	}}
 	if code := call(t, ts, "POST", "/v1/admin/lock/sign", adminToken, bad, nil); code != 400 {
 		t.Fatalf("bad signature accepted: %d", code)
+	}
+	var afterBad api.LockStatus
+	call(t, ts, "GET", "/v1/admin/lock", adminToken, nil, &afterBad)
+	if len(afterBad.Pending) != 2 {
+		t.Fatalf("partial batch persisted on bad sig: pending=%d", len(afterBad.Pending))
 	}
 
 	// Sign everything → lock becomes active, netmaps carry key + sigs.

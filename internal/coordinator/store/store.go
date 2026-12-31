@@ -14,7 +14,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-var ErrNotFound = errors.New("store: not found")
+var (
+	ErrNotFound           = errors.New("store: not found")
+	ErrLockBindingChanged = errors.New("store: lock binding changed")
+)
 
 type Store struct {
 	db *sql.DB
@@ -53,6 +56,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     created_at       TIMESTAMP NOT NULL,
     last_seen        TIMESTAMP NOT NULL
 );
+CREATE INDEX IF NOT EXISTS nodes_auth_secret_hash ON nodes(auth_secret_hash);
 CREATE TABLE IF NOT EXISTS enroll_tokens (
     token_hash TEXT PRIMARY KEY,
     name_hint  TEXT NOT NULL DEFAULT '',
@@ -325,14 +329,15 @@ func (s *Store) SetNodeTags(id string, tags []string) error {
 	return s.execOne(`UPDATE nodes SET tags = ? WHERE id = ?`, text.JoinCSV(tags), id)
 }
 
-// SetNodeDNSName records a backfilled public DNS name (devices enrolled
-// before a DNS provider was configured).
+// SetNodeDNSName records a public DNS name only if the node does not have one
+// yet (both post-enroll assignment and startup backfill race safely on
+// dns_name = ''). Returns ErrNotFound when the node is missing or already named.
 func (s *Store) SetNodeDNSName(id, name string) error {
-	return s.execOne(`UPDATE nodes SET dns_name = ? WHERE id = ?`, name, id)
+	return s.execOne(`UPDATE nodes SET dns_name = ? WHERE id = ? AND dns_name = ''`, name, id)
 }
 
 func (s *Store) SetStaticPeerDNSName(id, name string) error {
-	return s.execOne(`UPDATE static_peers SET dns_name = ? WHERE id = ?`, name, id)
+	return s.execOne(`UPDATE static_peers SET dns_name = ? WHERE id = ? AND dns_name = ''`, name, id)
 }
 
 func (s *Store) SetStaticPeerTags(id string, tags []string) error {
@@ -421,16 +426,94 @@ func (s *Store) SetNodeLockSig(id, sig string) error {
 	return s.execOne(`UPDATE nodes SET lock_sig = ? WHERE id = ?`, sig, id)
 }
 
-func (s *Store) SetStaticPeerLockSig(id, sig string) error {
-	return s.execOne(`UPDATE static_peers SET lock_sig = ? WHERE id = ?`, sig, id)
-}
-
 func (s *Store) ClearLockSigs() error {
 	if _, err := s.db.Exec(`UPDATE nodes SET lock_sig = ''`); err != nil {
 		return err
 	}
 	_, err := s.db.Exec(`UPDATE static_peers SET lock_sig = ''`)
 	return err
+}
+
+type LockSigUpdate struct {
+	Kind      string // "node" | "static"
+	ID        string
+	WGPubKey  string
+	OverlayIP string
+	Sig       string
+}
+
+func (s *Store) ApplyLockSigs(sigs []LockSigUpdate, pubMetaKey, expectedPubKey, activeMetaKey string) (pending int, activated bool, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback()
+
+	if pubMetaKey != "" {
+		var curPub string
+		err := tx.QueryRow(`SELECT value FROM meta WHERE key = ?`, pubMetaKey).Scan(&curPub)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && (curPub == "" || curPub != expectedPubKey)) {
+			return 0, false, fmt.Errorf("%w: lock public key changed", ErrLockBindingChanged)
+		}
+		if err != nil {
+			return 0, false, err
+		}
+	}
+
+	for _, u := range sigs {
+		var res sql.Result
+		switch u.Kind {
+		case "node":
+			res, err = tx.Exec(
+				`UPDATE nodes SET lock_sig = ? WHERE id = ? AND wg_pubkey = ? AND overlay_ip = ?`,
+				u.Sig, u.ID, u.WGPubKey, u.OverlayIP,
+			)
+		case "static":
+			res, err = tx.Exec(
+				`UPDATE static_peers SET lock_sig = ? WHERE id = ? AND wg_pubkey = ? AND overlay_ip = ?`,
+				u.Sig, u.ID, u.WGPubKey, u.OverlayIP,
+			)
+		default:
+			return 0, false, fmt.Errorf("store: unknown lock binding kind %q", u.Kind)
+		}
+		if err != nil {
+			return 0, false, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, false, err
+		}
+		if n == 0 {
+			return 0, false, fmt.Errorf("%w: %s/%s", ErrLockBindingChanged, u.Kind, u.ID)
+		}
+	}
+
+	var unsignedNodes, unsignedStatics int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM nodes WHERE lock_sig = ''`).Scan(&unsignedNodes); err != nil {
+		return 0, false, err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM static_peers WHERE lock_sig = ''`).Scan(&unsignedStatics); err != nil {
+		return 0, false, err
+	}
+	pending = unsignedNodes + unsignedStatics
+	if pending == 0 && activeMetaKey != "" {
+		var cur string
+		err := tx.QueryRow(`SELECT value FROM meta WHERE key = ?`, activeMetaKey).Scan(&cur)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, false, err
+		}
+		if cur != "1" {
+			if _, err := tx.Exec(`INSERT INTO meta (key, value) VALUES (?, '1')
+				ON CONFLICT(key) DO UPDATE SET value = excluded.value`, activeMetaKey); err != nil {
+				return 0, false, err
+			}
+			activated = true
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return pending, activated, nil
 }
 
 // --- meta key/value (netmap version, lock settings) ---
@@ -639,56 +722,175 @@ func (s *Store) DeletePublish(id string) error {
 
 // --- endpoints (M3 discovery data) ---
 
-// ReplaceEndpoints swaps all endpoints of the given kind for a node and
-// reports whether the address set actually changed (the timestamps are
-// refreshed either way — freshness feeds M3 candidate filtering).
-func (s *Store) ReplaceEndpoints(nodeID, kind string, addrs []string, now time.Time) (bool, error) {
+type EndpointUpdate struct {
+	NodeID string
+	Kind   string // "local" | "observed"
+	Addrs  []string
+}
+
+func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, freshness time.Duration) (bool, error) {
+	if len(updates) == 0 {
+		return false, nil
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
 
-	rows, err := tx.Query(`SELECT addr FROM endpoints WHERE node_id = ? AND kind = ?`, nodeID, kind)
-	if err != nil {
-		return false, err
+	type epKey struct {
+		nodeID string
+		kind   string
 	}
-	old := map[string]bool{}
-	for rows.Next() {
-		var a string
-		if err := rows.Scan(&a); err != nil {
-			rows.Close()
+	type epState struct {
+		addrs      map[string]struct{}
+		minUpdated time.Time
+	}
+
+	existing := make(map[epKey]*epState, len(updates))
+	if len(updates) == 1 {
+		u := updates[0]
+		rows, err := tx.Query(`SELECT addr, updated_at FROM endpoints WHERE node_id = ? AND kind = ?`, u.NodeID, u.Kind)
+		if err != nil {
 			return false, err
 		}
-		old[a] = true
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return false, err
-	}
-	changed := len(old) != len(addrs)
-	for _, a := range addrs {
-		if !old[a] {
-			changed = true
+		st := &epState{addrs: map[string]struct{}{}}
+		for rows.Next() {
+			var addr string
+			var ts time.Time
+			if err := rows.Scan(&addr, &ts); err != nil {
+				rows.Close()
+				return false, err
+			}
+			st.addrs[addr] = struct{}{}
+			if st.minUpdated.IsZero() || ts.Before(st.minUpdated) {
+				st.minUpdated = ts
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return false, err
+		}
+		if len(st.addrs) > 0 {
+			existing[epKey{u.NodeID, u.Kind}] = st
+		}
+	} else {
+		rows, err := tx.Query(`SELECT node_id, kind, addr, updated_at FROM endpoints`)
+		if err != nil {
+			return false, err
+		}
+		for rows.Next() {
+			var nodeID, kind, addr string
+			var ts time.Time
+			if err := rows.Scan(&nodeID, &kind, &addr, &ts); err != nil {
+				rows.Close()
+				return false, err
+			}
+			k := epKey{nodeID, kind}
+			st := existing[k]
+			if st == nil {
+				st = &epState{addrs: map[string]struct{}{}}
+				existing[k] = st
+			}
+			st.addrs[addr] = struct{}{}
+			if st.minUpdated.IsZero() || ts.Before(st.minUpdated) {
+				st.minUpdated = ts
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return false, err
 		}
 	}
 
-	if _, err := tx.Exec(`DELETE FROM endpoints WHERE node_id = ? AND kind = ?`, nodeID, kind); err != nil {
-		return false, err
-	}
-	if len(addrs) > 0 {
-		placeholders := make([]string, 0, len(addrs))
-		args := make([]any, 0, len(addrs)*4)
-		for _, a := range addrs {
-			placeholders = append(placeholders, "(?, ?, ?, ?)")
-			args = append(args, nodeID, kind, a, now.UTC())
+	nowUTC := now.UTC()
+	changed := false
+	for _, u := range updates {
+		want := make(map[string]struct{}, len(u.Addrs))
+		unique := make([]string, 0, len(u.Addrs))
+		for _, a := range u.Addrs {
+			if _, dup := want[a]; dup {
+				continue
+			}
+			want[a] = struct{}{}
+			unique = append(unique, a)
 		}
-		if _, err := tx.Exec(`INSERT INTO endpoints (node_id, kind, addr, updated_at) VALUES `+
-			strings.Join(placeholders, ", "), args...); err != nil {
-			return false, err
+
+		k := epKey{u.NodeID, u.Kind}
+		cur := existing[k]
+		var oldAddrs map[string]struct{}
+		if cur != nil {
+			oldAddrs = cur.addrs
+		}
+
+		sameSet := len(oldAddrs) == len(want)
+		if sameSet {
+			for a := range want {
+				if _, ok := oldAddrs[a]; !ok {
+					sameSet = false
+					break
+				}
+			}
+		}
+
+		if sameSet {
+			if len(want) == 0 {
+				continue
+			}
+			// freshness <= 0 preserves legacy ReplaceEndpoints semantics: always
+			// refresh updated_at without reporting changed=true.
+			if freshness <= 0 {
+				if _, err := tx.Exec(`UPDATE endpoints SET updated_at = ? WHERE node_id = ? AND kind = ?`, nowUTC, u.NodeID, u.Kind); err != nil {
+					return false, err
+				}
+				cur.minUpdated = nowUTC
+				continue
+			}
+			age := nowUTC.Sub(cur.minUpdated)
+			if age < freshness/3 {
+				continue
+			}
+			if _, err := tx.Exec(`UPDATE endpoints SET updated_at = ? WHERE node_id = ? AND kind = ?`, nowUTC, u.NodeID, u.Kind); err != nil {
+				return false, err
+			}
+			cur.minUpdated = nowUTC
+			if age >= freshness {
+				changed = true
+			}
+			continue
+		}
+
+		changed = true
+		if len(oldAddrs) > 0 {
+			if _, err := tx.Exec(`DELETE FROM endpoints WHERE node_id = ? AND kind = ?`, u.NodeID, u.Kind); err != nil {
+				return false, err
+			}
+		}
+		if len(unique) > 0 {
+			placeholders := make([]string, 0, len(unique))
+			args := make([]any, 0, len(unique)*4)
+			for _, a := range unique {
+				placeholders = append(placeholders, "(?, ?, ?, ?)")
+				args = append(args, u.NodeID, u.Kind, a, nowUTC)
+			}
+			if _, err := tx.Exec(`INSERT INTO endpoints (node_id, kind, addr, updated_at) VALUES `+
+				strings.Join(placeholders, ", "), args...); err != nil {
+				return false, err
+			}
+			existing[k] = &epState{addrs: want, minUpdated: nowUTC}
+		} else {
+			delete(existing, k)
 		}
 	}
+
 	return changed, tx.Commit()
+}
+
+// ReplaceEndpoints swaps all endpoints of the given kind for a node and
+// reports whether the address set actually changed (the timestamps are
+// refreshed either way — freshness feeds M3 candidate filtering).
+func (s *Store) ReplaceEndpoints(nodeID, kind string, addrs []string, now time.Time) (bool, error) {
+	return s.ReplaceEndpointsBatch([]EndpointUpdate{{NodeID: nodeID, Kind: kind, Addrs: addrs}}, now, 0)
 }
 
 func (s *Store) EndpointsByNode() (map[string][]Endpoint, error) {
