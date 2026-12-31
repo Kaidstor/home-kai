@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kaidstor/home-kai/internal/api"
@@ -76,6 +77,10 @@ type Server struct {
 	mu     sync.Mutex
 	wakeCh chan struct{} // closed and replaced on every netmap bump
 
+	netmapVer atomic.Int64
+	snapPtr   atomic.Pointer[netmapSnapshot]
+	snapMu    sync.Mutex
+
 	// enrollMu serializes overlay IP allocation and inserts for nodes and
 	// static peers, plus hub-uniqueness checks (read-then-write over shared state).
 	enrollMu sync.Mutex
@@ -91,18 +96,75 @@ func NewServer(cfg Config, st *store.Store, dnsProvider dns.Provider, log *slog.
 	if cfg.MTU == 0 {
 		cfg.MTU = 1420
 	}
-	return &Server{
+	s := &Server{
 		cfg: cfg, store: st, dns: dnsProvider, log: log,
 		wakeCh: make(chan struct{}), sessions: map[string]time.Time{},
 	}
+	if st != nil {
+		if v, err := st.NetmapVersion(); err == nil {
+			s.netmapVer.Store(v)
+		}
+	}
+	return s
 }
 
-// notifyNetmapChanged wakes all pending long-polls.
-func (s *Server) notifyNetmapChanged() {
+func (s *Server) signalWake() {
 	s.mu.Lock()
 	close(s.wakeCh)
 	s.wakeCh = make(chan struct{})
 	s.mu.Unlock()
+}
+
+func (s *Server) advanceNetmapVersion(v int64) {
+	for {
+		cur := s.netmapVer.Load()
+		if v <= cur {
+			return
+		}
+		if s.netmapVer.CompareAndSwap(cur, v) {
+			return
+		}
+	}
+}
+
+func (s *Server) currentNetmapVersion() (int64, error) {
+	if v := s.netmapVer.Load(); v > 0 {
+		return v, nil
+	}
+	v, err := s.store.NetmapVersion()
+	if err != nil {
+		return 0, err
+	}
+	s.netmapVer.CompareAndSwap(0, v)
+	return s.netmapVer.Load(), nil
+}
+
+func (s *Server) getNetmapSnapshot() (*netmapSnapshot, error) {
+	if snap := s.snapPtr.Load(); snap != nil {
+		return snap, nil
+	}
+	s.snapMu.Lock()
+	defer s.snapMu.Unlock()
+	if snap := s.snapPtr.Load(); snap != nil {
+		return snap, nil
+	}
+	raw, err := s.store.LoadNetmapSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	snap := compileNetmapSnapshot(raw)
+	s.advanceNetmapVersion(snap.version)
+	s.snapPtr.Store(snap)
+	return snap, nil
+}
+
+// notifyNetmapChanged invalidates the cached snapshot and wakes all pending long-polls.
+func (s *Server) notifyNetmapChanged() {
+	s.snapMu.Lock()
+	s.snapPtr.Store(nil)
+	s.netmapVer.Store(0)
+	s.snapMu.Unlock()
+	s.signalWake()
 }
 
 func (s *Server) wakeChan() <-chan struct{} {
@@ -119,7 +181,13 @@ func (s *Server) bumpNetmap() (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	s.notifyNetmapChanged()
+	// Invalidate snapshot before exposing the new version so no reader can pair
+	// a bumped version with a pre-bump snapshot.
+	s.snapMu.Lock()
+	s.snapPtr.Store(nil)
+	s.advanceNetmapVersion(version)
+	s.snapMu.Unlock()
+	s.signalWake()
 	return version, nil
 }
 

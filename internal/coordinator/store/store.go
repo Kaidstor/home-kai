@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -217,11 +218,167 @@ func (s *Store) NetmapVersion() (int64, error) {
 }
 
 func (s *Store) BumpNetmapVersion() (int64, error) {
-	_, err := s.db.Exec(`UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'netmap_version'`)
+	var v int64
+	err := s.db.QueryRow(`UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'netmap_version' RETURNING CAST(value AS INTEGER)`).Scan(&v)
+	return v, err
+}
+
+type NetmapSnapshot struct {
+	Version     int64
+	Nodes       []Node
+	StaticPeers []StaticPeer
+	Endpoints   map[string][]Endpoint
+	Publishes   []Publish
+	Policies    []Policy
+	LockPubKey  string
+	LockActive  bool
+}
+
+func (s *Store) LoadNetmapSnapshot() (NetmapSnapshot, error) {
+	tx, err := s.db.Begin()
 	if err != nil {
-		return 0, err
+		return NetmapSnapshot{}, err
 	}
-	return s.NetmapVersion()
+	defer tx.Rollback()
+
+	var snap NetmapSnapshot
+
+	rows, err := tx.Query(`SELECT key, value FROM meta WHERE key IN ('netmap_version', 'lock_pubkey', 'lock_active')`)
+	if err != nil {
+		return NetmapSnapshot{}, err
+	}
+	var hasVersion bool
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			rows.Close()
+			return NetmapSnapshot{}, err
+		}
+		switch k {
+		case "netmap_version":
+			ver, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				rows.Close()
+				return NetmapSnapshot{}, fmt.Errorf("store: parse netmap_version %q: %w", v, err)
+			}
+			snap.Version = ver
+			hasVersion = true
+		case "lock_pubkey":
+			snap.LockPubKey = v
+		case "lock_active":
+			snap.LockActive = v == "1"
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return NetmapSnapshot{}, err
+	}
+	rows.Close()
+	if !hasVersion {
+		return NetmapSnapshot{}, sql.ErrNoRows
+	}
+
+	// Do not reuse nodeCols here: auth_secret_hash must not enter the cached snapshot.
+	rows, err = tx.Query(`SELECT id, name, os, arch, role, wg_pubkey, wg_listen_port, overlay_ip, dns_name, created_at, last_seen, routes_advertised, routes_enabled, lock_sig, approved, tags FROM nodes ORDER BY created_at`)
+	if err != nil {
+		return NetmapSnapshot{}, err
+	}
+	for rows.Next() {
+		var n Node
+		var adv, en, tags string
+		if err := rows.Scan(&n.ID, &n.Name, &n.OS, &n.Arch, &n.Role, &n.WGPubKey, &n.WGListenPort,
+			&n.OverlayIP, &n.DNSName, &n.CreatedAt, &n.LastSeen, &adv, &en, &n.LockSig, &n.Approved, &tags); err != nil {
+			rows.Close()
+			return NetmapSnapshot{}, err
+		}
+		n.RoutesAdvertised, n.RoutesEnabled, n.Tags = text.SplitCSV(adv), text.SplitCSV(en), text.SplitCSV(tags)
+		snap.Nodes = append(snap.Nodes, n)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return NetmapSnapshot{}, err
+	}
+	rows.Close()
+
+	// Do not reuse staticPeerCols here: wg_privkey must not enter the cached snapshot.
+	rows, err = tx.Query(`SELECT id, name, wg_pubkey, overlay_ip, dns_name, created_at, lock_sig, tags FROM static_peers ORDER BY created_at`)
+	if err != nil {
+		return NetmapSnapshot{}, err
+	}
+	for rows.Next() {
+		var p StaticPeer
+		var tags string
+		if err := rows.Scan(&p.ID, &p.Name, &p.WGPubKey, &p.OverlayIP, &p.DNSName, &p.CreatedAt, &p.LockSig, &tags); err != nil {
+			rows.Close()
+			return NetmapSnapshot{}, err
+		}
+		p.Tags = text.SplitCSV(tags)
+		snap.StaticPeers = append(snap.StaticPeers, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return NetmapSnapshot{}, err
+	}
+	rows.Close()
+
+	rows, err = tx.Query(`SELECT node_id, kind, addr, updated_at FROM endpoints`)
+	if err != nil {
+		return NetmapSnapshot{}, err
+	}
+	snap.Endpoints = map[string][]Endpoint{}
+	for rows.Next() {
+		var e Endpoint
+		if err := rows.Scan(&e.NodeID, &e.Kind, &e.Addr, &e.UpdatedAt); err != nil {
+			rows.Close()
+			return NetmapSnapshot{}, err
+		}
+		snap.Endpoints[e.NodeID] = append(snap.Endpoints[e.NodeID], e)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return NetmapSnapshot{}, err
+	}
+	rows.Close()
+
+	rows, err = tx.Query(`SELECT id, name, listen_port, target, created_at FROM publishes ORDER BY listen_port`)
+	if err != nil {
+		return NetmapSnapshot{}, err
+	}
+	for rows.Next() {
+		var p Publish
+		if err := rows.Scan(&p.ID, &p.Name, &p.ListenPort, &p.Target, &p.CreatedAt); err != nil {
+			rows.Close()
+			return NetmapSnapshot{}, err
+		}
+		snap.Publishes = append(snap.Publishes, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return NetmapSnapshot{}, err
+	}
+	rows.Close()
+
+	rows, err = tx.Query(`SELECT id, name, src_tags, dst_tags, protocol, ports, enabled, created_at FROM policies ORDER BY created_at`)
+	if err != nil {
+		return NetmapSnapshot{}, err
+	}
+	for rows.Next() {
+		var p Policy
+		var src, dst, ports string
+		if err := rows.Scan(&p.ID, &p.Name, &src, &dst, &p.Protocol, &ports, &p.Enabled, &p.CreatedAt); err != nil {
+			rows.Close()
+			return NetmapSnapshot{}, err
+		}
+		p.SrcTags, p.DstTags, p.Ports = text.SplitCSV(src), text.SplitCSV(dst), text.SplitCSV(ports)
+		snap.Policies = append(snap.Policies, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return NetmapSnapshot{}, err
+	}
+	rows.Close()
+
+	return snap, nil
 }
 
 // --- enroll tokens (only the hash is stored) ---
@@ -331,7 +488,7 @@ func (s *Store) SetNodeTags(id string, tags []string) error {
 
 // SetNodeDNSName records a public DNS name only if the node does not have one
 // yet (both post-enroll assignment and startup backfill race safely on
-// dns_name = ''). Returns ErrNotFound when the node is missing or already named.
+// dns_name = ”). Returns ErrNotFound when the node is missing or already named.
 func (s *Store) SetNodeDNSName(id, name string) error {
 	return s.execOne(`UPDATE nodes SET dns_name = ? WHERE id = ? AND dns_name = ''`, name, id)
 }

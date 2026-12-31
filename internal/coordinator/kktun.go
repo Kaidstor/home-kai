@@ -133,6 +133,30 @@ func (s *Server) ipModeAllowed() bool {
 	return true
 }
 
+func (s *Server) ipModeAllowedSnapshot(snap *netmapSnapshot) bool {
+	select {
+	case <-s.gateway.failed:
+		return false
+	default:
+	}
+	if snap.lockActive != (s.gateway.pin != "") || (snap.lockActive && snap.lockPub != s.gateway.pin) {
+		return false
+	}
+	return !snap.anyPolicyEnabled
+}
+
+func (s *Server) ipAccessSnapshot(n store.Node, snap *netmapSnapshot) bool {
+	if !n.Approved || !n.IsKKTun() || !s.ipModeAllowedSnapshot(snap) {
+		return false
+	}
+	if s.gateway.pin == "" {
+		return true
+	}
+	pub, err := base64.StdEncoding.DecodeString(s.gateway.pin)
+	sig, e := base64.StdEncoding.DecodeString(n.LockSig)
+	return err == nil && e == nil && len(pub) == ed25519.PublicKeySize && ed25519.Verify(pub, api.LockMessage(n.WGPubKey, n.OverlayIP), sig)
+}
+
 func (s *Server) ipAccess(n store.Node) bool {
 	if !n.Approved || !n.IsKKTun() || !s.ipModeAllowed() {
 		return false
@@ -243,8 +267,12 @@ func (s *Server) handleIP(w http.ResponseWriter, r *http.Request, node store.Nod
 	}()
 	checkWake := func() bool {
 		wake = s.wakeChan()
-		fresh, err := s.store.NodeByID(node.ID)
-		return err == nil && fresh.WGPubKey == current.WGPubKey && fresh.OverlayIP == node.OverlayIP && s.ipAccess(fresh)
+		snap, err := s.getNetmapSnapshot()
+		if err != nil {
+			return false
+		}
+		fresh, ok := snap.nodeByID[node.ID]
+		return ok && fresh.WGPubKey == current.WGPubKey && fresh.OverlayIP == node.OverlayIP && s.ipAccessSnapshot(fresh, snap)
 	}
 	batchLimit := kktunBatchMaxBytes - (s.cfg.MTU + 2)
 	batch := make([]byte, 0, max(kktunBatchMaxBytes, s.cfg.MTU+2))

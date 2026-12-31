@@ -463,6 +463,78 @@ func TestKKTunSessionCancelAndReplacement(t *testing.T) {
 	}
 }
 
+func TestKKTunWakeRevokesViaSnapshot(t *testing.T) {
+	t.Run("policy_enabled", func(t *testing.T) {
+		dst := netip.MustParseAddr("100.87.0.130")
+		src := netip.MustParseAddr("100.87.0.2")
+		s, node, leaf := newDirectKKTunTestSetup(t, dst.String())
+		// Pre-warm the cached snapshot before the stream opens.
+		if _, err := s.getNetmapSnapshot(); err != nil {
+			t.Fatal(err)
+		}
+		cancel, rw, done := startHandleIP(t, s, node, leaf)
+		defer cancel()
+
+		// A disabled policy bump must refresh the snapshot without closing the stream.
+		if err := s.store.CreatePolicy(store.Policy{
+			ID: "pol_off", Name: "off", Protocol: "any", Enabled: false, CreatedAt: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.bumpNetmap(); err != nil {
+			t.Fatal(err)
+		}
+		pkt := makeIPv4Packet(24, src, dst)
+		pkt[20] = 0x55
+		enqueueDirect(s, dst, pkt)
+		select {
+		case got := <-rw.writes:
+			if tags := decodeBatchTags(t, got); !slices.Equal(tags, []byte{0x55}) {
+				t.Fatalf("stream packet mismatch after disabled policy: %x", tags)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("stream did not stay alive after disabled policy bump")
+		}
+
+		// Enabling a policy bumps netmap and must immediately revoke the KKTun tunnel via snapshot.
+		if err := s.store.CreatePolicy(store.Policy{
+			ID: "pol_on", Name: "on", Protocol: "any", Enabled: true, CreatedAt: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.bumpNetmap(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("KKTun stream stayed open after enabling ACL policy")
+		}
+	})
+
+	t.Run("node_deleted", func(t *testing.T) {
+		dst := netip.MustParseAddr("100.87.0.130")
+		s, node, leaf := newDirectKKTunTestSetup(t, dst.String())
+		if _, err := s.getNetmapSnapshot(); err != nil {
+			t.Fatal(err)
+		}
+		cancel, _, done := startHandleIP(t, s, node, leaf)
+		defer cancel()
+
+		if err := s.store.DeleteNode(node.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.bumpNetmap(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("KKTun stream stayed open after deleting node")
+		}
+	})
+}
+
 func makeIPv4Packet(size int, src, dst netip.Addr) []byte {
 	p := make([]byte, size)
 	p[0] = 0x45

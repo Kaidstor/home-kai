@@ -1,7 +1,9 @@
 package coordinator
 
 import (
+	"fmt"
 	"net/http/httptest"
+	"net/netip"
 	"reflect"
 	"testing"
 
@@ -273,5 +275,105 @@ func TestStaticPeerTags(t *testing.T) {
 	if code := call(t, ts, "POST", "/v1/admin/static-peers/sp_nope/tags", adminToken,
 		api.TagsRequest{Tags: []string{"x"}}, nil); code != 404 {
 		t.Fatalf("tagging a ghost peer: %d", code)
+	}
+}
+
+func TestACLWithoutSelfAndLargeTagIntersection(t *testing.T) {
+	manyA := []string{"t01", "t02", "t03", "t04", "t05", "t06", "t07", "t08", "t09", "t10"}
+	manyB := []string{"t10", "t11", "t12", "t13", "t14", "t15", "t16", "t17", "t18", "t19"}
+	manyDisjoint := []string{"u01", "u02", "u03", "u04", "u05", "u06", "u07", "u08", "u09", "u10"}
+	unsortedB := []string{"z9", "z8", "z7", "z6", "z5", "z4", "z3", "z2", "t05"}
+
+	if !intersects(manyA, manyB) || intersects(manyA, manyDisjoint) || !intersects(manyA, unsortedB) {
+		t.Fatal("intersects failed on large sorted/unsorted tag sets")
+	}
+
+	hub := store.Node{ID: "n_hub", Role: "hub", OverlayIP: "100.87.0.1", Tags: manyA}
+	a := store.Node{ID: "n_a", Role: "node", OverlayIP: "100.87.0.2", Tags: manyA}
+	b := store.Node{ID: "n_b", Role: "node", OverlayIP: "100.87.0.3", Tags: manyB}
+	nodes := []store.Node{hub, a, b}
+	pols := []store.Policy{{ID: "p1", SrcTags: manyB, DstTags: manyA, Protocol: "tcp", Ports: []string{"443"}, Enabled: true}}
+
+	// FilterRules for 'a' must exclude 'a' itself while keeping hub and 'b'.
+	fr := computeFilterRules(a, nodes, nil, pols)
+	wantFR := []api.FilterRule{{SrcCIDRs: []string{"100.87.0.1/32", "100.87.0.3/32"}, Protocol: "tcp", Ports: []string{"443"}}}
+	if !reflect.DeepEqual(fr, wantFR) {
+		t.Fatalf("filter rules:\n got %+v\nwant %+v", fr, wantFR)
+	}
+
+	// ForwardRules on hub for 'a' and 'b': each dst excludes its own CIDR from SrcCIDRs.
+	fwd := computeForwardRules(hub, nodes, nil, pols)
+	wantFwd := []api.ForwardRule{
+		{SrcCIDRs: []string{"100.87.0.1/32", "100.87.0.3/32"}, DstCIDRs: []string{"100.87.0.2/32"}, Protocol: "tcp", Ports: []string{"443"}},
+		{SrcCIDRs: []string{"100.87.0.1/32", "100.87.0.2/32"}, DstCIDRs: []string{"100.87.0.3/32"}, Protocol: "tcp", Ports: []string{"443"}},
+	}
+	if !reflect.DeepEqual(fwd, wantFwd) {
+		t.Fatalf("forward rules:\n got %+v\nwant %+v", fwd, wantFwd)
+	}
+}
+
+var benchForwardRulesSink []api.ForwardRule
+
+func BenchmarkComputeForwardRules(b *testing.B) {
+	tagsPool := [][]string{
+		{"web", "prod"},
+		{"db", "prod"},
+		{"it", "office"},
+		{"dev", "office"},
+		{"ops", "prod"},
+		{"ci", "infra"},
+	}
+	pols := []store.Policy{
+		{ID: "p1", SrcTags: []string{"it"}, DstTags: []string{"web"}, Protocol: "tcp", Ports: []string{"443"}, Enabled: true},
+		{ID: "p2", SrcTags: []string{"ops"}, DstTags: []string{"prod"}, Protocol: "tcp", Ports: []string{"22", "443"}, Enabled: true},
+		{ID: "p3", SrcTags: []string{"dev"}, DstTags: []string{"dev"}, Protocol: "any", Enabled: true},
+		{ID: "p4", SrcTags: []string{"office"}, DstTags: []string{"db"}, Protocol: "tcp", Ports: []string{"5432"}, Enabled: true},
+		{ID: "p5", SrcTags: []string{"ci"}, DstTags: []string{"web", "db"}, Protocol: "tcp", Ports: []string{"8080"}, Enabled: true},
+		{ID: "p6", SrcTags: []string{"infra"}, DstTags: []string{"prod"}, Protocol: "udp", Ports: []string{"53"}, Enabled: true},
+		{ID: "p7", SrcTags: []string{"web"}, DstTags: []string{"db"}, Protocol: "tcp", Ports: []string{"5432"}, Enabled: true},
+		{ID: "p8", SrcTags: []string{"it", "ops"}, DstTags: []string{"infra"}, Protocol: "any", Enabled: true},
+		{ID: "p9", SrcTags: []string{"prod"}, DstTags: []string{"prod"}, Protocol: "tcp", Ports: []string{"9100"}, Enabled: true},
+		{ID: "p10", Protocol: "icmp", Enabled: true},
+	}
+
+	for _, nDevices := range []int{50, 200} {
+		b.Run(fmt.Sprintf("%d_devices_10_policies", nDevices), func(b *testing.B) {
+			nStatics := nDevices / 5
+			nNodes := nDevices - nStatics
+			nodes := make([]store.Node, 0, nNodes)
+			for i := range nNodes {
+				role := string(api.RoleNode)
+				if i == 0 {
+					role = string(api.RoleHub)
+				}
+				ip := netip.AddrFrom4([4]byte{100, 87, byte((i + 1) / 256), byte((i + 1) % 256)}).String()
+				n := store.Node{
+					ID:        fmt.Sprintf("n_%03d", i),
+					Role:      role,
+					OverlayIP: ip,
+					Tags:      tagsPool[i%len(tagsPool)],
+				}
+				if i > 0 && i%15 == 0 {
+					n.RoutesEnabled = []string{fmt.Sprintf("10.%d.0.0/24", i)}
+				}
+				nodes = append(nodes, n)
+			}
+			statics := make([]store.StaticPeer, 0, nStatics)
+			for i := range nStatics {
+				ip := netip.AddrFrom4([4]byte{100, 87, 10, byte(i + 1)}).String()
+				statics = append(statics, store.StaticPeer{
+					ID:        fmt.Sprintf("sp_%03d", i),
+					OverlayIP: ip,
+					Tags:      tagsPool[i%len(tagsPool)],
+				})
+			}
+			hub := nodes[0]
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				benchForwardRulesSink = computeForwardRules(hub, nodes, statics, pols)
+			}
+		})
 	}
 }
