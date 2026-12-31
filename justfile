@@ -1,8 +1,8 @@
-set shell := ["bash", "-cu"]
-set dotenv-load := true          # локальный .env (gitignored): KAI_VPS=root@your-vps-ip
+set shell := ["zsh", "-cu"]
+set dotenv-load := true          # локальный .env (gitignored): KAI_VPS=my-vpn
 
 # Deploy target — override in .env or `export KAI_VPS=root@your-vps-ip`
-vps := env_var_or_default("KAI_VPS", "root@vpn.example.com")
+vps := env_var_or_default("KAI_VPS", "my-vpn")
 version := `git describe --tags --always --dirty 2>/dev/null || echo dev`
 ldflags := "-s -w -X github.com/kaidstor/home-kai/internal/agent.Version=" + version
 
@@ -26,7 +26,7 @@ test:
 # Залить бинари на VPS (rsync: временный файл + rename, поэтому безопасно поверх работающего бинаря)
 deploy-vps: build-linux
     rsync -az bin/linux-amd64/kai-coordinator bin/linux-amd64/kai-agent bin/linux-amd64/home-kai {{vps}}:/usr/local/bin/
-    ssh {{vps}} 'systemctl restart kai-coordinator kai-agent 2>/dev/null || true'
+    ssh {{vps}} 'systemctl restart kai-coordinator && systemctl restart kai-agent && systemctl is-active --quiet kai-coordinator kai-agent && systemctl show kai-coordinator kai-agent -p ActiveState -p MainPID -p NRestarts'
 
 # Первичная установка на VPS: конфиг-каталоги, systemd-юниты, sysctl
 provision-vps:
