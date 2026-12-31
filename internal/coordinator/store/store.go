@@ -488,7 +488,7 @@ func (s *Store) SetNodeTags(id string, tags []string) error {
 
 // SetNodeDNSName records a public DNS name only if the node does not have one
 // yet (both post-enroll assignment and startup backfill race safely on
-// dns_name = ”). Returns ErrNotFound when the node is missing or already named.
+// dns_name = ''). Returns ErrNotFound when the node is missing or already named.
 func (s *Store) SetNodeDNSName(id, name string) error {
 	return s.execOne(`UPDATE nodes SET dns_name = ? WHERE id = ? AND dns_name = ''`, name, id)
 }
@@ -885,13 +885,13 @@ type EndpointUpdate struct {
 	Addrs  []string
 }
 
-func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, freshness time.Duration) (bool, error) {
+func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, freshness time.Duration) (changed, refreshed bool, err error) {
 	if len(updates) == 0 {
-		return false, nil
+		return false, false, nil
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer tx.Rollback()
 
@@ -909,7 +909,7 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 		u := updates[0]
 		rows, err := tx.Query(`SELECT addr, updated_at FROM endpoints WHERE node_id = ? AND kind = ?`, u.NodeID, u.Kind)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		st := &epState{addrs: map[string]struct{}{}}
 		for rows.Next() {
@@ -917,7 +917,7 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 			var ts time.Time
 			if err := rows.Scan(&addr, &ts); err != nil {
 				rows.Close()
-				return false, err
+				return false, false, err
 			}
 			st.addrs[addr] = struct{}{}
 			if st.minUpdated.IsZero() || ts.Before(st.minUpdated) {
@@ -926,7 +926,7 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return false, err
+			return false, false, err
 		}
 		if len(st.addrs) > 0 {
 			existing[epKey{u.NodeID, u.Kind}] = st
@@ -934,14 +934,14 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 	} else {
 		rows, err := tx.Query(`SELECT node_id, kind, addr, updated_at FROM endpoints`)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		for rows.Next() {
 			var nodeID, kind, addr string
 			var ts time.Time
 			if err := rows.Scan(&nodeID, &kind, &addr, &ts); err != nil {
 				rows.Close()
-				return false, err
+				return false, false, err
 			}
 			k := epKey{nodeID, kind}
 			st := existing[k]
@@ -956,12 +956,11 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return false, err
+			return false, false, err
 		}
 	}
 
 	nowUTC := now.UTC()
-	changed := false
 	for _, u := range updates {
 		want := make(map[string]struct{}, len(u.Addrs))
 		unique := make([]string, 0, len(u.Addrs))
@@ -998,9 +997,10 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 			// refresh updated_at without reporting changed=true.
 			if freshness <= 0 {
 				if _, err := tx.Exec(`UPDATE endpoints SET updated_at = ? WHERE node_id = ? AND kind = ?`, nowUTC, u.NodeID, u.Kind); err != nil {
-					return false, err
+					return false, false, err
 				}
 				cur.minUpdated = nowUTC
+				refreshed = true
 				continue
 			}
 			age := nowUTC.Sub(cur.minUpdated)
@@ -1008,9 +1008,10 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 				continue
 			}
 			if _, err := tx.Exec(`UPDATE endpoints SET updated_at = ? WHERE node_id = ? AND kind = ?`, nowUTC, u.NodeID, u.Kind); err != nil {
-				return false, err
+				return false, false, err
 			}
 			cur.minUpdated = nowUTC
+			refreshed = true
 			if age >= freshness {
 				changed = true
 			}
@@ -1020,7 +1021,7 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 		changed = true
 		if len(oldAddrs) > 0 {
 			if _, err := tx.Exec(`DELETE FROM endpoints WHERE node_id = ? AND kind = ?`, u.NodeID, u.Kind); err != nil {
-				return false, err
+				return false, false, err
 			}
 		}
 		if len(unique) > 0 {
@@ -1032,7 +1033,7 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 			}
 			if _, err := tx.Exec(`INSERT INTO endpoints (node_id, kind, addr, updated_at) VALUES `+
 				strings.Join(placeholders, ", "), args...); err != nil {
-				return false, err
+				return false, false, err
 			}
 			existing[k] = &epState{addrs: want, minUpdated: nowUTC}
 		} else {
@@ -1040,14 +1041,15 @@ func (s *Store) ReplaceEndpointsBatch(updates []EndpointUpdate, now time.Time, f
 		}
 	}
 
-	return changed, tx.Commit()
+	return changed, refreshed, tx.Commit()
 }
 
 // ReplaceEndpoints swaps all endpoints of the given kind for a node and
 // reports whether the address set actually changed (the timestamps are
 // refreshed either way — freshness feeds M3 candidate filtering).
 func (s *Store) ReplaceEndpoints(nodeID, kind string, addrs []string, now time.Time) (bool, error) {
-	return s.ReplaceEndpointsBatch([]EndpointUpdate{{NodeID: nodeID, Kind: kind, Addrs: addrs}}, now, 0)
+	changed, _, err := s.ReplaceEndpointsBatch([]EndpointUpdate{{NodeID: nodeID, Kind: kind, Addrs: addrs}}, now, 0)
+	return changed, err
 }
 
 func (s *Store) EndpointsByNode() (map[string][]Endpoint, error) {

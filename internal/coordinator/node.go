@@ -379,7 +379,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, node store
 		}
 	}
 
-	epChanged, err := s.store.ReplaceEndpointsBatch(updates, now, endpointFreshness)
+	epChanged, epRefreshed, err := s.store.ReplaceEndpointsBatch(updates, now, endpointFreshness)
 	if err != nil {
 		s.errInternal(w, err)
 		return
@@ -390,6 +390,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, node store
 	// only when it retracts a previously enabled route.
 	advChanged, enabledChanged, err := s.store.SetAdvertisedRoutes(node.ID, routes)
 	if err != nil {
+		if epRefreshed {
+			s.invalidateSnapshot()
+		}
 		s.errInternal(w, err)
 		return
 	}
@@ -398,12 +401,16 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, node store
 	}
 
 	// Endpoint/route changes alter M3 candidates or subnet routing — wake the
-	// long-polls. Unchanged heartbeats (the common case) bump nothing.
+	// long-polls. Unchanged heartbeats (the common case) bump nothing, but a
+	// silent timestamp refresh must still drop the cached snapshot so live
+	// endpoints do not age out after 15m.
 	if epChanged || enabledChanged {
 		if _, err := s.bumpNetmap(); err != nil {
 			s.errInternal(w, err)
 			return
 		}
+	} else if epRefreshed {
+		s.invalidateSnapshot()
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -131,12 +131,23 @@ func (s *Server) currentNetmapVersion() (int64, error) {
 	if v := s.netmapVer.Load(); v > 0 {
 		return v, nil
 	}
+	s.snapMu.Lock()
+	defer s.snapMu.Unlock()
+	if v := s.netmapVer.Load(); v > 0 {
+		return v, nil
+	}
 	v, err := s.store.NetmapVersion()
 	if err != nil {
 		return 0, err
 	}
-	s.netmapVer.CompareAndSwap(0, v)
-	return s.netmapVer.Load(), nil
+	s.advanceNetmapVersion(v)
+	return v, nil
+}
+
+func (s *Server) invalidateSnapshot() {
+	s.snapMu.Lock()
+	s.snapPtr.Store(nil)
+	s.snapMu.Unlock()
 }
 
 func (s *Server) getNetmapSnapshot() (*netmapSnapshot, error) {

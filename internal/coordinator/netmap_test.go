@@ -98,7 +98,7 @@ func TestNetmapSnapshotEndpointFreshnessNotFrozen(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := srv.store.ReplaceEndpointsBatch([]store.EndpointUpdate{
+	if _, _, err := srv.store.ReplaceEndpointsBatch([]store.EndpointUpdate{
 		{NodeID: s2.ID, Kind: "local", Addrs: []string{"192.168.1.20:51820"}},
 		{NodeID: s2.ID, Kind: "observed", Addrs: []string{"198.51.100.20:51820"}},
 	}, t0, 0); err != nil {
@@ -147,6 +147,64 @@ func TestNetmapSnapshotEndpointFreshnessNotFrozen(t *testing.T) {
 	}
 }
 
+func TestNetmapSnapshotInvalidatedOnSilentEndpointRefresh(t *testing.T) {
+	ts, srv := newTestServerSrv(t)
+	now := time.Now().UTC()
+	t0 := now.Add(-6 * time.Minute) // inside [freshness/3, freshness)
+
+	h := store.Node{ID: "n_hub", Name: "hub", OS: "linux", Role: string(api.RoleHub), WGPubKey: "HUBK", OverlayIP: "100.87.0.1", AuthSecretHash: sha256hex("sec-hub"), CreatedAt: t0, LastSeen: now, Approved: true}
+	s1 := store.Node{ID: "n_1", Name: "s1", OS: "linux", Role: string(api.RoleNode), WGPubKey: "S1K", OverlayIP: "100.87.0.2", AuthSecretHash: sha256hex("sec-s1"), CreatedAt: t0.Add(time.Second), LastSeen: now, Approved: true}
+	s2 := store.Node{ID: "n_2", Name: "s2", OS: "linux", Role: string(api.RoleNode), WGPubKey: "S2K", OverlayIP: "100.87.0.3", AuthSecretHash: sha256hex("sec-s2"), CreatedAt: t0.Add(2 * time.Second), LastSeen: now, Approved: true}
+	for _, n := range []store.Node{h, s1, s2} {
+		if err := srv.store.CreateNode(n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := srv.store.ReplaceEndpointsBatch([]store.EndpointUpdate{
+		{NodeID: s2.ID, Kind: "local", Addrs: []string{"192.168.1.20:51820"}},
+	}, t0, endpointFreshness); err != nil {
+		t.Fatal(err)
+	}
+
+	nmBefore, err := srv.buildNetmapForAt(s1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nmBefore.Peers) != 2 || len(nmBefore.Peers[1].Candidates) != 1 {
+		t.Fatalf("expected initial candidate, got %+v", nmBefore.Peers)
+	}
+	verBefore, err := srv.currentNetmapVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wake := srv.wakeChan()
+
+	// Heartbeat with the same endpoint at age=6m refreshes updated_at silently
+	// (no netmap bump, no wake), and must drop the cached snapshot.
+	if code := call(t, ts, "POST", "/v1/status", "sec-s2", api.StatusReport{
+		EndpointsLocal: []string{"192.168.1.20:51820"},
+	}, nil); code != 204 {
+		t.Fatalf("status refresh: %d", code)
+	}
+	select {
+	case <-wake:
+		t.Fatal("silent endpoint refresh must not wake long-polls")
+	default:
+	}
+	if verAfter, err := srv.currentNetmapVersion(); err != nil || verAfter != verBefore {
+		t.Fatalf("version changed on silent refresh: %d -> %d (err=%v)", verBefore, verAfter, err)
+	}
+
+	// Past t0+15m (but well within now+15m): refreshed endpoint must remain live.
+	nmAfter, err := srv.buildNetmapForAt(s1, t0.Add(endpointFreshness+time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nmAfter.Peers) != 2 || len(nmAfter.Peers[1].Candidates) != 1 || nmAfter.Peers[1].Candidates[0] != "192.168.1.20:51820" {
+		t.Fatalf("refreshed endpoint expired prematurely: %+v", nmAfter.Peers)
+	}
+}
+
 func TestBuildNetmapConcurrentNoSharedSliceMutation(t *testing.T) {
 	_, srv := newTestServerSrv(t)
 	now := time.Now().UTC()
@@ -181,7 +239,7 @@ func TestBuildNetmapConcurrentNoSharedSliceMutation(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := srv.store.ReplaceEndpointsBatch([]store.EndpointUpdate{
+	if _, _, err := srv.store.ReplaceEndpointsBatch([]store.EndpointUpdate{
 		{NodeID: "n_lin1", Kind: "local", Addrs: []string{"192.168.1.2:51820"}},
 		{NodeID: "n_lin2", Kind: "local", Addrs: []string{"192.168.1.3:51820"}},
 		{NodeID: "n_mac", Kind: "local", Addrs: []string{"192.168.1.4:51820"}},
@@ -350,7 +408,7 @@ func BenchmarkBuildNetmapFanout(b *testing.B) {
 					)
 				}
 			}
-			if _, err := st.ReplaceEndpointsBatch(epUpdates, now, 0); err != nil {
+			if _, _, err := st.ReplaceEndpointsBatch(epUpdates, now, 0); err != nil {
 				b.Fatal(err)
 			}
 			for i := range 5 {

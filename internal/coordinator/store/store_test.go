@@ -94,16 +94,16 @@ func TestReplaceEndpointsBatchFreshness(t *testing.T) {
 	}
 
 	// Initial insert marks changed=true.
-	changed, err := s.ReplaceEndpointsBatch(batch, t0, freshness)
-	if err != nil || !changed {
-		t.Fatalf("initial insert: changed=%v err=%v", changed, err)
+	changed, refreshed, err := s.ReplaceEndpointsBatch(batch, t0, freshness)
+	if err != nil || !changed || refreshed {
+		t.Fatalf("initial insert: changed=%v refreshed=%v err=%v", changed, refreshed, err)
 	}
 
 	// Within freshness/3 (4m < 5m): write is skipped, updated_at stays t0.
 	tSkip := t0.Add(4 * time.Minute)
-	changed, err = s.ReplaceEndpointsBatch(batch, tSkip, freshness)
-	if err != nil || changed {
-		t.Fatalf("within freshness/3: changed=%v err=%v", changed, err)
+	changed, refreshed, err = s.ReplaceEndpointsBatch(batch, tSkip, freshness)
+	if err != nil || changed || refreshed {
+		t.Fatalf("within freshness/3: changed=%v refreshed=%v err=%v", changed, refreshed, err)
 	}
 	eps, err := s.EndpointsByNode()
 	if err != nil {
@@ -113,11 +113,11 @@ func TestReplaceEndpointsBatchFreshness(t *testing.T) {
 		t.Fatalf("expected skipped write (updated_at=%v), got %v", t0, eps["n_2"][0].UpdatedAt)
 	}
 
-	// Between freshness/3 and freshness (6m): updated_at refreshed, changed=false.
+	// Between freshness/3 and freshness (6m): updated_at refreshed, changed=false, refreshed=true.
 	tRefresh := t0.Add(6 * time.Minute)
-	changed, err = s.ReplaceEndpointsBatch(batch, tRefresh, freshness)
-	if err != nil || changed {
-		t.Fatalf("refresh window: changed=%v err=%v", changed, err)
+	changed, refreshed, err = s.ReplaceEndpointsBatch(batch, tRefresh, freshness)
+	if err != nil || changed || !refreshed {
+		t.Fatalf("refresh window: changed=%v refreshed=%v err=%v", changed, refreshed, err)
 	}
 	eps, err = s.EndpointsByNode()
 	if err != nil {
@@ -130,9 +130,9 @@ func TestReplaceEndpointsBatchFreshness(t *testing.T) {
 	// Past freshness (>=15m since tRefresh) with the exact same address string:
 	// must refresh updated_at AND return changed=true so netmaps re-publish it.
 	tExpired := tRefresh.Add(freshness)
-	changed, err = s.ReplaceEndpointsBatch(batch, tExpired, freshness)
-	if err != nil || !changed {
-		t.Fatalf("reappearance after expiry: changed=%v err=%v", changed, err)
+	changed, refreshed, err = s.ReplaceEndpointsBatch(batch, tExpired, freshness)
+	if err != nil || !changed || !refreshed {
+		t.Fatalf("reappearance after expiry: changed=%v refreshed=%v err=%v", changed, refreshed, err)
 	}
 	eps, err = s.EndpointsByNode()
 	if err != nil {

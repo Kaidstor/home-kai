@@ -104,11 +104,13 @@ func (s *Server) handleLockInit(w http.ResponseWriter, r *http.Request) {
 			s.errInternal(w, err)
 			return
 		}
+		s.invalidateSnapshot()
 	}
 	if err := s.store.SetMeta(metaLockPubKey, req.PublicKey); err != nil {
 		s.errInternal(w, err)
 		return
 	}
+	s.invalidateSnapshot()
 	s.log.Info("network lock armed — sign all bindings to activate", "key", req.PublicKey)
 	s.logEvent(evLockInit, "admin", "network lock инициализирован (ожидает подписи)")
 	w.WriteHeader(http.StatusNoContent)

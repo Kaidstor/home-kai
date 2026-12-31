@@ -185,7 +185,6 @@ type netmapSnapshot struct {
 	lockPub            string
 	lockActive         bool
 	endpointsByNode    map[string][]store.Endpoint
-	policies           []store.Policy
 	compiledPolicies   []compiledPolicy
 	anyPolicyEnabled   bool
 	enabledRoutesCount int
@@ -231,7 +230,6 @@ func compileNetmapSnapshot(raw store.NetmapSnapshot) *netmapSnapshot {
 		lockPub:            raw.LockPubKey,
 		lockActive:         raw.LockActive,
 		endpointsByNode:    raw.Endpoints,
-		policies:           raw.Policies,
 		compiledPolicies:   compiled,
 		anyPolicyEnabled:   len(compiled) > 0,
 		enabledRoutesCount: enabledRoutesCount,
