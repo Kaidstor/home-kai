@@ -16,17 +16,58 @@ import (
 	"github.com/kaidstor/home-kai/internal/kktun"
 )
 
+const (
+	kktunBatchMaxBytes   = 32 * 1024
+	kktunBatchMaxPackets = 32
+)
+
 type ipGateway struct {
-	pool   netip.Prefix
-	pin    string
-	tun    io.ReadWriter
-	mu     sync.Mutex
-	peers  map[netip.Addr]*ipSession
-	failed chan struct{}
+	pool      netip.Prefix
+	forbidden [4]netip.Addr
+	pin       string
+	tun       io.ReadWriter
+	mu        sync.RWMutex
+	peers     map[netip.Addr]*ipSession
+	bufPool   sync.Pool
+	failed    chan struct{}
 }
 type ipSession struct {
-	queue chan []byte
+	queue chan *[]byte
 	stop  chan struct{}
+}
+
+func newIPGateway(overlay, pool netip.Prefix, pin string, tun io.ReadWriter) *ipGateway {
+	return &ipGateway{
+		pool: pool,
+		forbidden: [4]netip.Addr{
+			overlay.Masked().Addr(),
+			broadcastAddr(overlay),
+			pool.Masked().Addr(),
+			broadcastAddr(pool),
+		},
+		pin:    pin,
+		tun:    tun,
+		failed: make(chan struct{}),
+		peers:  make(map[netip.Addr]*ipSession),
+	}
+}
+
+func (g *ipGateway) getBuf(n int) *[]byte {
+	if v := g.bufPool.Get(); v != nil {
+		bp := v.(*[]byte)
+		if cap(*bp) >= n {
+			*bp = (*bp)[:n]
+			return bp
+		}
+	}
+	b := make([]byte, n, max(n, 2048))
+	return &b
+}
+
+func (g *ipGateway) putBuf(bp *[]byte) {
+	if bp != nil {
+		g.bufPool.Put(bp)
+	}
 }
 
 func (s *Server) EnableKKTun(pool netip.Prefix, pin string) error {
@@ -57,7 +98,7 @@ func (s *Server) EnableKKTun(pool netip.Prefix, pin string) error {
 	if err != nil {
 		return err
 	}
-	s.gateway = &ipGateway{pool: pool, pin: pin, tun: dev, failed: make(chan struct{}), peers: make(map[netip.Addr]*ipSession)}
+	s.gateway = newIPGateway(s.cfg.OverlayCIDR, pool, pin, dev)
 	go func() {
 		defer dev.Close()
 		defer close(s.gateway.failed)
@@ -115,14 +156,19 @@ func (g *ipGateway) route(mtu int) error {
 		if !ok || n > mtu {
 			continue
 		}
-		g.mu.Lock()
-		if peer := g.peers[dst]; peer != nil {
-			select {
-			case peer.queue <- kktun.Frame(buf[:n]):
-			default:
-			}
+		g.mu.RLock()
+		peer := g.peers[dst]
+		g.mu.RUnlock()
+		if peer == nil || len(peer.queue) == cap(peer.queue) {
+			continue
 		}
-		g.mu.Unlock()
+		bp := g.getBuf(n)
+		copy(*bp, buf[:n])
+		select {
+		case peer.queue <- bp:
+		default:
+			g.putBuf(bp)
+		}
 	}
 }
 
@@ -145,7 +191,7 @@ func (s *Server) handleIP(w http.ResponseWriter, r *http.Request, node store.Nod
 		writeErr(w, 500, "stream deadlines unsupported")
 		return
 	}
-	session := &ipSession{queue: make(chan []byte, 128), stop: make(chan struct{})}
+	session := &ipSession{queue: make(chan *[]byte, 128), stop: make(chan struct{})}
 	g.mu.Lock()
 	if old := g.peers[ip]; old != nil {
 		close(old.stop)
@@ -158,6 +204,14 @@ func (s *Server) handleIP(w http.ResponseWriter, r *http.Request, node store.Nod
 			delete(g.peers, ip)
 		}
 		g.mu.Unlock()
+		for {
+			select {
+			case bp := <-session.queue:
+				g.putBuf(bp)
+			default:
+				return
+			}
+		}
 	}()
 	w.Header().Set(kktun.Header, "1")
 	w.WriteHeader(http.StatusOK)
@@ -187,6 +241,13 @@ func (s *Server) handleIP(w http.ResponseWriter, r *http.Request, node store.Nod
 			return err
 		})
 	}()
+	checkWake := func() bool {
+		wake = s.wakeChan()
+		fresh, err := s.store.NodeByID(node.ID)
+		return err == nil && fresh.WGPubKey == current.WGPubKey && fresh.OverlayIP == node.OverlayIP && s.ipAccess(fresh)
+	}
+	batchLimit := kktunBatchMaxBytes - (s.cfg.MTU + 2)
+	batch := make([]byte, 0, max(kktunBatchMaxBytes, s.cfg.MTU+2))
 	for {
 		select {
 		case <-done:
@@ -198,20 +259,63 @@ func (s *Server) handleIP(w http.ResponseWriter, r *http.Request, node store.Nod
 		case <-r.Context().Done():
 			return
 		case <-wake:
-			wake = s.wakeChan()
-			fresh, err := s.store.NodeByID(node.ID)
-			if err != nil || fresh.WGPubKey != current.WGPubKey || fresh.OverlayIP != node.OverlayIP || !s.ipAccess(fresh) {
+			if !checkWake() {
 				return
 			}
-		case pkt := <-session.queue:
-			src, _, ok := kktun.Addresses(pkt[2:])
-			if !ok || !s.allowedIP(src) {
+		case bp := <-session.queue:
+			batch = batch[:0]
+			if src, _, ok := kktun.Addresses(*bp); ok && s.allowedIP(src) {
+				batch = kktun.AppendFrame(batch, *bp)
+			}
+			g.putBuf(bp)
+		drain:
+			for count := 1; count < kktunBatchMaxPackets && len(batch) <= batchLimit; count++ {
+				select {
+				case <-done:
+					return
+				case <-g.failed:
+					return
+				case <-session.stop:
+					return
+				case <-r.Context().Done():
+					return
+				case <-wake:
+					if !checkWake() {
+						return
+					}
+				case next := <-session.queue:
+					if src, _, ok := kktun.Addresses(*next); ok && s.allowedIP(src) {
+						batch = kktun.AppendFrame(batch, *next)
+					}
+					g.putBuf(next)
+				default:
+					break drain
+				}
+			}
+			if len(batch) == 0 {
 				continue
+			}
+			// Re-check control signals before writing so a saturated queue cannot
+			// delay session replacement or node revocation across select choices.
+			select {
+			case <-done:
+				return
+			case <-g.failed:
+				return
+			case <-session.stop:
+				return
+			case <-r.Context().Done():
+				return
+			case <-wake:
+				if !checkWake() {
+					return
+				}
+			default:
 			}
 			if rc.SetWriteDeadline(time.Now().Add(20*time.Second)) != nil {
 				return
 			}
-			if _, err := w.Write(pkt); err != nil || rc.Flush() != nil {
+			if _, err := w.Write(batch); err != nil || rc.Flush() != nil {
 				return
 			}
 			if rc.SetWriteDeadline(time.Time{}) != nil {
@@ -222,10 +326,18 @@ func (s *Server) handleIP(w http.ResponseWriter, r *http.Request, node store.Nod
 }
 
 func (s *Server) allowedIP(ip netip.Addr) bool {
-	for _, p := range []netip.Prefix{s.cfg.OverlayCIDR, s.gateway.pool} {
-		if ip == p.Masked().Addr() || ip == broadcastAddr(p) {
-			return false
-		}
+	if !s.cfg.OverlayCIDR.Contains(ip) {
+		return false
 	}
-	return s.cfg.OverlayCIDR.Contains(ip)
+	g := s.gateway
+	if !g.forbidden[0].IsValid() {
+		// Fallback for tests that build ipGateway literals without EnableKKTun.
+		for _, p := range [2]netip.Prefix{s.cfg.OverlayCIDR, g.pool} {
+			if ip == p.Masked().Addr() || ip == broadcastAddr(p) {
+				return false
+			}
+		}
+		return true
+	}
+	return ip != g.forbidden[0] && ip != g.forbidden[1] && ip != g.forbidden[2] && ip != g.forbidden[3]
 }
