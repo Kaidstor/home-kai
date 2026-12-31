@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -190,6 +191,21 @@ func main() {
 		clientAuth = tls.RequestClientCert
 	}
 	handler := srv.Handler()
+	if socket := os.Getenv("KAI_METRICS_SOCKET"); socket != "" {
+		if info, err := os.Lstat(socket); err == nil && info.Mode()&os.ModeSocket != 0 {
+			if err := os.Remove(socket); err != nil {
+				fatal(err)
+			}
+		}
+		listener, err := net.Listen("unix", socket)
+		if err != nil {
+			fatal(err)
+		}
+		metrics := &http.Server{Handler: srv.LocalMetrics(), ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
+		go func() {
+			log.Error("local metrics stopped", "err", metrics.Serve(listener))
+		}()
+	}
 
 	// Devices enrolled before DNS was configured get their names on start.
 	go srv.BackfillDNS(context.Background())

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kaidstor/home-kai/internal/api"
@@ -18,12 +19,19 @@ import (
 )
 
 type ipGateway struct {
-	pool   netip.Prefix
-	pin    string
-	tun    io.ReadWriter
-	mu     sync.Mutex
-	peers  map[netip.Addr]*ipSession
-	failed chan struct{}
+	pool    netip.Prefix
+	pin     string
+	tun     io.ReadWriter
+	mu      sync.Mutex
+	peers   map[netip.Addr]*ipSession
+	traffic map[netip.Addr]*ipTraffic
+	peak    int
+	drops   uint64
+	failed  chan struct{}
+}
+type ipTraffic struct {
+	nodeID string
+	rx, tx atomic.Uint64
 }
 type ipSession struct {
 	queue chan []byte
@@ -120,7 +128,10 @@ func (g *ipGateway) route(mtu int) error {
 		if peer := g.peers[dst]; peer != nil {
 			select {
 			case peer.queue <- kktun.Frame(buf[:n]):
+				g.peak = max(g.peak, len(peer.queue))
 			default:
+				g.peak = cap(peer.queue)
+				g.drops++
 			}
 		}
 		g.mu.Unlock()
@@ -146,8 +157,16 @@ func (s *Server) handleIP(w http.ResponseWriter, r *http.Request, node store.Nod
 		writeErr(w, 500, "stream deadlines unsupported")
 		return
 	}
-	session := &ipSession{queue: make(chan []byte, 128), stop: make(chan struct{})}
+	session := &ipSession{queue: make(chan []byte, kktun.QueueCapacity), stop: make(chan struct{})}
 	g.mu.Lock()
+	if g.traffic == nil {
+		g.traffic = make(map[netip.Addr]*ipTraffic)
+	}
+	traffic := g.traffic[ip]
+	if traffic == nil || traffic.nodeID != node.ID {
+		traffic = &ipTraffic{nodeID: node.ID}
+		g.traffic[ip] = traffic
+	}
 	if old := g.peers[ip]; old != nil {
 		close(old.stop)
 	}
@@ -185,7 +204,8 @@ func (s *Server) handleIP(w http.ResponseWriter, r *http.Request, node store.Nod
 				return io.EOF
 			default:
 			}
-			_, err := g.tun.Write(p)
+			n, err := g.tun.Write(p)
+			traffic.rx.Add(uint64(n))
 			return err
 		})
 	}()
@@ -216,6 +236,7 @@ func (s *Server) handleIP(w http.ResponseWriter, r *http.Request, node store.Nod
 			if _, err := w.Write(pkt); err != nil || rc.Flush() != nil {
 				return
 			}
+			traffic.tx.Add(uint64(len(pkt) - 2))
 			if rc.SetWriteDeadline(time.Time{}) != nil {
 				return
 			}

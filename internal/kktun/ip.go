@@ -17,6 +17,7 @@ import (
 
 const Authority = "home-kai:0"
 const Header = "X-KKTun-IP"
+const QueueCapacity = 384
 
 func Certificate(seed []byte) (tls.Certificate, error) {
 	if len(seed) != ed25519.SeedSize {

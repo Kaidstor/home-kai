@@ -31,7 +31,7 @@ func (a *Agent) runKKTun(ctx context.Context, ip netip.Addr) error {
 	go a.serveLocalAPI(ctx)
 	go func() { defer close(syncDone); a.syncLoop(ctx) }()
 	go a.certificateLoop(ctx)
-	packets := make(chan []byte, 128)
+	packets := make(chan []byte, kktun.QueueCapacity)
 	failed := make(chan error, 1)
 	go func() {
 		buf := make([]byte, a.st.MTU+1)

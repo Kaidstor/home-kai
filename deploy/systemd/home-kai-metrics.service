@@ -1,0 +1,12 @@
+[Unit]
+Description=Collect HomeKai hub and queue metrics
+After=docker.service kai-coordinator.service kai-agent.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -ec 'ip=$$(/usr/bin/docker inspect -f "{{.NetworkSettings.Networks.vpn.IPAddress}}" vmetrics); exec /usr/sbin/runuser -u kai -- /usr/bin/python3 /usr/local/lib/home-kai/collect.py "$$ip"'
+TimeoutStartSec=14
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
