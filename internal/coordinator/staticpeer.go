@@ -77,9 +77,7 @@ func (s *Server) handleStaticPeerCreate(w http.ResponseWriter, r *http.Request) 
 	if dnsName != "" {
 		err := s.store.SetStaticPeerDNSName(sp.ID, dnsName)
 		if errors.Is(err, store.ErrNotFound) {
-			if delErr := s.dns.DeleteA(r.Context(), dnsName); delErr != nil {
-				s.log.Warn("static peer: orphan dns cleanup failed", "id", sp.ID, "fqdn", dnsName, "err", delErr)
-			}
+			s.cleanupOrphanDNS(r.Context(), dnsName)
 			cur, getErr := s.store.StaticPeerByID(sp.ID)
 			if errors.Is(getErr, store.ErrNotFound) {
 				writeErr(w, http.StatusConflict, "static peer was deleted during creation")
@@ -91,9 +89,7 @@ func (s *Server) handleStaticPeerCreate(w http.ResponseWriter, r *http.Request) 
 			}
 			dnsName = cur.DNSName
 		} else if err != nil {
-			if delErr := s.dns.DeleteA(r.Context(), dnsName); delErr != nil {
-				s.log.Warn("static peer: orphan dns cleanup failed", "id", sp.ID, "fqdn", dnsName, "err", delErr)
-			}
+			s.cleanupOrphanDNS(r.Context(), dnsName)
 			s.log.Warn("static peer: save dns name failed", "id", sp.ID, "fqdn", dnsName, "err", err)
 			dnsName = ""
 		}
