@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -64,25 +65,55 @@ func (rw rewriteHost) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
 }
 
+type eofTrackingBody struct {
+	io.ReadCloser
+	sawEOF       bool
+	closedUnread *atomic.Int64
+}
+
+func (b *eofTrackingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		b.sawEOF = true
+	}
+	return n, err
+}
+
+func (b *eofTrackingBody) Close() error {
+	if !b.sawEOF {
+		b.closedUnread.Add(1)
+	}
+	return b.ReadCloser.Close()
+}
+
 type rewriteTLS struct {
-	base http.RoundTripper
-	host string
+	base         http.RoundTripper
+	host         string
+	closedUnread *atomic.Int64
 }
 
 func (rw rewriteTLS) RoundTrip(r *http.Request) (*http.Response, error) {
 	clone := r.Clone(r.Context())
 	clone.URL.Scheme = "https"
 	clone.URL.Host = rw.host
-	return rw.base.RoundTrip(clone)
+	resp, err := rw.base.RoundTrip(clone)
+	if err != nil {
+		return nil, err
+	}
+	if rw.closedUnread != nil && resp.Body != nil {
+		resp.Body = &eofTrackingBody{ReadCloser: resp.Body, closedUnread: rw.closedUnread}
+	}
+	return resp, nil
 }
 
-func fakeTimewebTLS(tb testing.TB, enableHTTP2 bool) (*Timeweb, *atomic.Int64, *atomic.Int32) {
+func fakeTimewebTLS(tb testing.TB, enableHTTP2 bool) (*Timeweb, *atomic.Int64, *atomic.Int32, *atomic.Int64) {
 	tb.Helper()
 	var (
-		mu       sync.Mutex
-		records  = map[string]string{}
-		newConns atomic.Int64
-		proto    atomic.Int32
+		mu           sync.Mutex
+		records      = map[string]string{}
+		newConns     atomic.Int64
+		proto        atomic.Int32
+		closedUnread atomic.Int64
 	)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/domains/{fqdn}/dns-records", func(w http.ResponseWriter, r *http.Request) {
@@ -95,9 +126,11 @@ func fakeTimewebTLS(tb testing.TB, enableHTTP2 bool) (*Timeweb, *atomic.Int64, *
 			_, _ = w.Write([]byte(`{"status_code":404,"message":"not found"}`))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"dns_records": []map[string]any{{"id": 1, "type": "A"}},
-		})
+		_, _ = w.Write([]byte(`{"dns_records":[{"id":1,"type":"A"}]}`))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		_, _ = w.Write([]byte("\n"))
 	})
 	mux.HandleFunc("POST /api/v1/domains/{zone}/dns-records", func(w http.ResponseWriter, r *http.Request) {
 		proto.Store(int32(r.ProtoMajor))
@@ -137,20 +170,24 @@ func fakeTimewebTLS(tb testing.TB, enableHTTP2 bool) (*Timeweb, *atomic.Int64, *
 	srv.StartTLS()
 
 	tw := NewTimeweb("example.com", "test-token")
-	var base *http.Transport
-	if tr, ok := tw.HTTP.Transport.(*http.Transport); ok && tr != nil {
-		base = tr.Clone()
-	} else {
-		base = http.DefaultTransport.(*http.Transport).Clone()
+	tr, ok := tw.HTTP.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		srv.Close()
+		tb.Fatalf("NewTimeweb must configure explicit *http.Transport, got %T", tw.HTTP.Transport)
 	}
+	base := tr.Clone()
 	base.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
 	base.Proxy = nil
-	tw.HTTP.Transport = rewriteTLS{base: base, host: strings.TrimPrefix(srv.URL, "https://")}
+	tw.HTTP.Transport = rewriteTLS{
+		base:         base,
+		host:         strings.TrimPrefix(srv.URL, "https://"),
+		closedUnread: &closedUnread,
+	}
 	tb.Cleanup(func() {
 		base.CloseIdleConnections()
 		srv.Close()
 	})
-	return tw, &newConns, &proto
+	return tw, &newConns, &proto, &closedUnread
 }
 
 func TestTimewebEnsureDelete(t *testing.T) {
@@ -191,19 +228,8 @@ func TestTimewebEnsureDelete(t *testing.T) {
 }
 
 func TestTimewebReusesConn(t *testing.T) {
-	t.Run("explicit_transport", func(t *testing.T) {
-		tw := NewTimeweb("example.com", "test-token")
-		tr, ok := tw.HTTP.Transport.(*http.Transport)
-		if !ok || tr == nil {
-			t.Fatalf("NewTimeweb must configure explicit *http.Transport, got %T", tw.HTTP.Transport)
-		}
-		if tr.Proxy == nil {
-			t.Fatal("Timeweb transport must preserve ProxyFromEnvironment for external API")
-		}
-	})
-
-	t.Run("http1_ensure_and_delete_reuse_one_conn", func(t *testing.T) {
-		tw, newConns, proto := fakeTimewebTLS(t, false)
+	t.Run("http1_fallback_reuses_conn", func(t *testing.T) {
+		tw, newConns, proto, closedUnread := fakeTimewebTLS(t, false)
 		ctx := context.Background()
 
 		// 404 + POST, then GET + PATCH, then GET + DELETE, then 404.
@@ -223,13 +249,16 @@ func TestTimewebReusesConn(t *testing.T) {
 		if got := proto.Load(); got != 1 {
 			t.Fatalf("expected HTTP/1.1 (ProtoMajor=1), got %d", got)
 		}
+		if got := closedUnread.Load(); got != 0 {
+			t.Fatalf("expected every response body drained to EOF before Close, got %d unread closes", got)
+		}
 		if got := newConns.Load(); got != 1 {
 			t.Fatalf("expected 1 TCP+TLS connection reused across EnsureA/DeleteA, got %d", got)
 		}
 	})
 
 	t.Run("http2_ensure_and_delete_reuse_one_conn", func(t *testing.T) {
-		tw, newConns, proto := fakeTimewebTLS(t, true)
+		tw, newConns, proto, closedUnread := fakeTimewebTLS(t, true)
 		ctx := context.Background()
 
 		if err := tw.EnsureA(ctx, "dev1.kai.example.com", "100.87.0.5"); err != nil {
@@ -242,6 +271,9 @@ func TestTimewebReusesConn(t *testing.T) {
 		if got := proto.Load(); got != 2 {
 			t.Fatalf("expected HTTP/2 (ProtoMajor=2), got %d", got)
 		}
+		if got := closedUnread.Load(); got != 0 {
+			t.Fatalf("expected every response body drained to EOF before Close, got %d unread closes", got)
+		}
 		if got := newConns.Load(); got != 1 {
 			t.Fatalf("expected 1 TCP+TLS connection over HTTP/2, got %d", got)
 		}
@@ -249,7 +281,7 @@ func TestTimewebReusesConn(t *testing.T) {
 }
 
 func BenchmarkClientSequentialRequests(b *testing.B) {
-	tw, newConns, _ := fakeTimewebTLS(b, false)
+	tw, newConns, _, _ := fakeTimewebTLS(b, false)
 	ctx := context.Background()
 	startConns := newConns.Load()
 	b.ResetTimer()

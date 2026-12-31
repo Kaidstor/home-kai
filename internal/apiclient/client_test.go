@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,43 @@ func newPinnedTLSServer(tb testing.TB, enableHTTP2 bool, h http.Handler) (*httpt
 
 	sum := sha256.Sum256(srv.Certificate().Raw)
 	return srv, hex.EncodeToString(sum[:]), &newConns
+}
+
+type eofTrackingBody struct {
+	io.ReadCloser
+	sawEOF       bool
+	closedUnread *atomic.Int64
+}
+
+func (b *eofTrackingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		b.sawEOF = true
+	}
+	return n, err
+}
+
+func (b *eofTrackingBody) Close() error {
+	if !b.sawEOF {
+		b.closedUnread.Add(1)
+	}
+	return b.ReadCloser.Close()
+}
+
+type eofTrackingTransport struct {
+	base         http.RoundTripper
+	closedUnread atomic.Int64
+}
+
+func (t *eofTrackingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Body != nil {
+		resp.Body = &eofTrackingBody{ReadCloser: resp.Body, closedUnread: &t.closedUnread}
+	}
+	return resp, nil
 }
 
 // A bearer token must never travel over plaintext or an unpinned TLS session:
@@ -66,16 +104,24 @@ func TestClientIgnoresHTTPSProxy(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
 	}))
 
-	c, err := New(srv.URL, fp, "tok")
+	// Use a non-loopback host: Go's http.ProxyFromEnvironment always bypasses
+	// 127.0.0.1, so a non-loopback authority guarantees proxy routing if Proxy
+	// is accidentally enabled.
+	const coordHost = "coordinator.invalid:8443"
+	c, err := New("https://"+coordHost, fp, "tok")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(c.http.CloseIdleConnections)
 
-	// Guard against Go's process-wide envProxyOnce caching an empty HTTPS_PROXY
-	// if another test runs earlier under -shuffle.
-	if tr, ok := c.http.Transport.(*http.Transport); !ok || tr.Proxy != nil {
-		t.Fatalf("apiclient transport must not enable Proxy (got %T, Proxy!=nil: %v)", c.http.Transport, ok && tr.Proxy != nil)
+	srvAddr := srv.Listener.Addr().String()
+	dialer := &net.Dialer{}
+	tr := c.http.Transport.(*http.Transport)
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == coordHost {
+			return dialer.DialContext(ctx, network, srvAddr)
+		}
+		return dialer.DialContext(ctx, network, addr)
 	}
 
 	code, err := c.Do(context.Background(), http.MethodGet, "/ok", nil, nil)
@@ -92,7 +138,11 @@ func TestClientReusesConnAndPinningOverHTTP2(t *testing.T) {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/json", func(w http.ResponseWriter, r *http.Request) {
 			seenProto.Store(int32(r.ProtoMajor))
-			_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			_, _ = w.Write([]byte("\n"))
 		})
 		mux.HandleFunc("/discard", func(w http.ResponseWriter, r *http.Request) {
 			seenProto.Store(int32(r.ProtoMajor))
@@ -101,7 +151,11 @@ func TestClientReusesConnAndPinningOverHTTP2(t *testing.T) {
 		mux.HandleFunc("/err", func(w http.ResponseWriter, r *http.Request) {
 			seenProto.Store(int32(r.ProtoMajor))
 			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "bad input"})
+			_, _ = w.Write([]byte(`{"error":"bad input"}`))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			_, _ = w.Write([]byte("\n"))
 		})
 		return mux
 	}
@@ -150,7 +204,7 @@ func TestClientReusesConnAndPinningOverHTTP2(t *testing.T) {
 		}
 	})
 
-	t.Run("http1_drains_body_and_reuses_conn", func(t *testing.T) {
+	t.Run("http1_fallback_reuses_conn", func(t *testing.T) {
 		var proto atomic.Int32
 		srv, fp, newConns := newPinnedTLSServer(t, false, newHandler(&proto))
 		ctx := context.Background()
@@ -159,7 +213,10 @@ func TestClientReusesConnAndPinningOverHTTP2(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(c.http.CloseIdleConnections)
+		baseTr := c.http.Transport.(*http.Transport)
+		t.Cleanup(baseTr.CloseIdleConnections)
+		tracker := &eofTrackingTransport{base: baseTr}
+		c.http.Transport = tracker
 
 		for range 3 {
 			var out map[string]string
@@ -176,6 +233,9 @@ func TestClientReusesConnAndPinningOverHTTP2(t *testing.T) {
 
 		if got := proto.Load(); got != 1 {
 			t.Fatalf("expected HTTP/1.1 (ProtoMajor=1), got %d", got)
+		}
+		if got := tracker.closedUnread.Load(); got != 0 {
+			t.Fatalf("expected every response body drained to EOF before Close, got %d unread closes", got)
 		}
 		if got := newConns.Load(); got != 1 {
 			t.Fatalf("expected 1 TCP+TLS connection reused across HTTP/1.1 requests, got %d", got)
