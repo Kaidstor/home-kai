@@ -5,6 +5,7 @@ package wgdev
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -131,4 +132,96 @@ func setChecksum(packet []byte, offset int) {
 		sum = (sum >> 16) + (sum & 0xffff)
 	}
 	binary.BigEndian.PutUint16(packet[offset:], ^uint16(sum))
+}
+
+func TestLinuxApplyPeersDiffAndErrorInvalidation(t *testing.T) {
+	k, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := k.PublicKey()
+	var current []PeerStatus
+	var gotConfigs []wgtypes.Config
+	var failNext error
+
+	d := &linuxDevice{
+		applied: map[wgtypes.Key]appliedPeer{},
+		peersFn: func() ([]PeerStatus, error) { return current, nil },
+		configure: func(cfg wgtypes.Config) error {
+			if failNext != nil {
+				err := failNext
+				failNext = nil
+				return err
+			}
+			gotConfigs = append(gotConfigs, cfg)
+			for _, p := range cfg.Peers {
+				if p.Remove {
+					current = nil
+					continue
+				}
+				if len(current) == 0 {
+					current = []PeerStatus{{PublicKey: p.PublicKey}}
+				}
+			}
+			return nil
+		},
+	}
+
+	peer := PeerConfig{
+		PublicKey:  pub,
+		Endpoint:   "198.51.100.1:51820",
+		AllowedIPs: []netip.Prefix{netip.MustParsePrefix("100.87.0.8/32")},
+		Keepalive:  25 * time.Second,
+	}
+	if err := d.ApplyPeers([]PeerConfig{peer}); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotConfigs) != 1 {
+		t.Fatalf("initial apply: got %d ConfigureDevice calls, want 1", len(gotConfigs))
+	}
+
+	// Unchanged peer skips ConfigureDevice completely.
+	if err := d.ApplyPeers([]PeerConfig{peer}); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotConfigs) != 1 {
+		t.Fatalf("unchanged apply invoked ConfigureDevice (%d calls)", len(gotConfigs))
+	}
+
+	// Only AllowedIPs changed: Endpoint and Keepalive must stay nil.
+	peer.AllowedIPs = append(peer.AllowedIPs, netip.MustParsePrefix("10.20.0.0/24"))
+	if err := d.ApplyPeers([]PeerConfig{peer}); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotConfigs) != 2 || len(gotConfigs[1].Peers) != 1 {
+		t.Fatalf("expected 1 peer diff on AllowedIPs change: %+v", gotConfigs)
+	}
+	upd := gotConfigs[1].Peers[0]
+	if upd.Endpoint != nil || upd.PersistentKeepaliveInterval != nil || !upd.ReplaceAllowedIPs || len(upd.AllowedIPs) != 2 {
+		t.Fatalf("unexpected AllowedIPs diff: %+v", upd)
+	}
+
+	// Demotion clears AllowedIPs and sets keepalive=0.
+	peer.Endpoint, peer.AllowedIPs, peer.Keepalive = "", nil, 0
+	if err := d.ApplyPeers([]PeerConfig{peer}); err != nil {
+		t.Fatal(err)
+	}
+	dem := gotConfigs[2].Peers[0]
+	if !dem.ReplaceAllowedIPs || len(dem.AllowedIPs) != 0 || dem.PersistentKeepaliveInterval == nil || *dem.PersistentKeepaliveInterval != 0 {
+		t.Fatalf("demotion diff must clear allowed IPs and keepalive: %+v", dem)
+	}
+
+	// ConfigureDevice error invalidates applied cache so next call reconciles in full.
+	failNext = errors.New("netlink failed")
+	changed := peer
+	changed.Keepalive = 15 * time.Second
+	if err := d.ApplyPeers([]PeerConfig{changed}); err == nil {
+		t.Fatal("expected ConfigureDevice error")
+	}
+	if err := d.ApplyPeers([]PeerConfig{peer}); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotConfigs) != 4 {
+		t.Fatalf("expected full reconcile after error, got %d calls", len(gotConfigs))
+	}
 }

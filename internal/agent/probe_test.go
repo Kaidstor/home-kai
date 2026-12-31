@@ -1,9 +1,13 @@
 package agent
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -16,17 +20,29 @@ import (
 
 // fakeDevice records applied peers and serves canned runtime statuses.
 type fakeDevice struct {
-	applied  []wgdev.PeerConfig
-	statuses []wgdev.PeerStatus
-	routes   []netip.Prefix
+	applied         []wgdev.PeerConfig
+	applyErr        error
+	statuses        []wgdev.PeerStatus
+	routes          []netip.Prefix
+	syncRoutesCalls int
 }
 
-func (f *fakeDevice) Name() string                          { return "kai-test" }
-func (f *fakeDevice) ApplyPeers(p []wgdev.PeerConfig) error { f.applied = p; return nil }
-func (f *fakeDevice) Peers() ([]wgdev.PeerStatus, error)    { return f.statuses, nil }
-func (f *fakeDevice) SyncRoutes(p []netip.Prefix) error     { f.routes = p; return nil }
-func (f *fakeDevice) SetPrivateKey(_ wgtypes.Key) error     { return nil }
-func (f *fakeDevice) Close() error                          { return nil }
+func (f *fakeDevice) Name() string { return "kai-test" }
+func (f *fakeDevice) ApplyPeers(p []wgdev.PeerConfig) error {
+	if f.applyErr != nil {
+		return f.applyErr
+	}
+	f.applied = p
+	return nil
+}
+func (f *fakeDevice) Peers() ([]wgdev.PeerStatus, error) { return f.statuses, nil }
+func (f *fakeDevice) SyncRoutes(p []netip.Prefix) error {
+	f.syncRoutesCalls++
+	f.routes = p
+	return nil
+}
+func (f *fakeDevice) SetPrivateKey(_ wgtypes.Key) error { return nil }
+func (f *fakeDevice) Close() error                      { return nil }
 
 func testAgent(t *testing.T) (*Agent, *fakeDevice, *api.Netmap, string) {
 	t.Helper()
@@ -242,5 +258,201 @@ func TestHubAppliesPeersVerbatim(t *testing.T) {
 	}
 	if len(a.probes) != 0 {
 		t.Fatalf("hub must not probe: %+v", a.probes)
+	}
+}
+
+func TestValidCandidatesReservesPublicSlot(t *testing.T) {
+	var in []string
+	for i := range 10 {
+		in = append(in, fmt.Sprintf("10.0.0.%d:51820", i+1))
+	}
+	pub := "203.0.113.7:41641"
+	in = append(in, pub)
+
+	got := validCandidates(in)
+	if len(got) != maxCandidates {
+		t.Fatalf("len=%d, want %d: %v", len(got), maxCandidates, got)
+	}
+	if !slices.Contains(got, pub) {
+		t.Fatalf("public candidate evicted by local private addresses: %v", got)
+	}
+
+	for _, name := range []string{"vmnet1", "vboxnet0", "bridge0", "tun0", "tap0", "podman0", "cni0", "flannel.1", "zt0", "awdl0", "llw0"} {
+		if !virtualIface(name) {
+			t.Fatalf("virtualIface(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"en0", "eth0", "wlan0"} {
+		if virtualIface(name) {
+			t.Fatalf("virtualIface(%q) = true, want false", name)
+		}
+	}
+}
+
+func TestSyncLoopBackoffOnApplyError(t *testing.T) {
+	a, dev, nm, _ := testAgent(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Sequence of ApplyPeers outcomes: fail x3, succeed, fail x1 (must reset to 1s), then 304 + fail x1.
+	attempt := 0
+	a.fetchNetmap = func(_ context.Context, _ int64) (*api.Netmap, error) {
+		attempt++
+		switch attempt {
+		case 1, 2, 3:
+			dev.applyErr = errors.New("apply failed")
+			return nm, nil
+		case 4:
+			dev.applyErr = nil
+			return nm, nil
+		case 5:
+			dev.applyErr = errors.New("apply failed again")
+			return nm, nil
+		case 6:
+			return nil, nil // 304 resets backoff
+		case 7:
+			dev.applyErr = errors.New("apply failed after 304")
+			return nm, nil
+		default:
+			cancel()
+			return nil, context.Canceled
+		}
+	}
+
+	var waits []time.Duration
+	a.syncWait = func(_ context.Context, d time.Duration) bool {
+		waits = append(waits, d)
+		return len(waits) < 5
+	}
+
+	a.syncLoop(ctx)
+
+	if len(waits) != 5 {
+		t.Fatalf("got %d backoff waits %v, want 5", len(waits), waits)
+	}
+	// Backoff bases: 1s, 2s, 4s, then reset to 1s after success, then reset to 1s after 304.
+	bases := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, time.Second, time.Second}
+	for i, base := range bases {
+		maxD := base + base/2
+		if waits[i] < base || waits[i] > maxD {
+			t.Fatalf("wait[%d] = %v, want in [%v, %v] (all=%v)", i, waits[i], base, maxD, waits)
+		}
+	}
+}
+
+func TestProbeStepAppliesCurrentNetmapNotStale(t *testing.T) {
+	a, dev, nm1, peerPub := testAgent(t)
+	nm1.Peers[0].Endpoint = "hub.example:51820"
+	nm1.Peers[0].AllowedIPs = []string{"100.87.0.0/16", "172.18.0.0/16"}
+	a.lookupEndpoint = func(_ context.Context, _ string) (netip.AddrPort, error) {
+		return netip.MustParseAddrPort("203.0.113.1:51820"), nil
+	}
+	if err := a.applyNetmap(nm1); err != nil {
+		t.Fatal(err)
+	}
+	dev.syncRoutesCalls = 0
+
+	// Clear cache so probeStep -> applyPeersOnly triggers DNS outside applyMu,
+	// giving a deterministic window where a newer netmap (nm2) lands before
+	// applyPeersOnly acquires applyMu.
+	a.dnsMu.Lock()
+	clear(a.dnsCache)
+	a.dnsMu.Unlock()
+
+	peer2Key, _ := wgkeys.Generate()
+	nm2 := &api.Netmap{
+		Version: 2,
+		Self:    nm1.Self,
+		Peers: []api.Peer{
+			{NodeID: "n_hub", Hostname: "hub", Role: api.RoleHub, WGPublicKey: nm1.Peers[0].WGPublicKey,
+				Endpoint: "203.0.113.2:51820", AllowedIPs: []string{"100.87.0.0/16", "172.18.0.0/16"}, KeepaliveSec: 25},
+			nm1.Peers[1],
+			{NodeID: "n_peer2", Hostname: "he-4", Role: api.RoleNode, WGPublicKey: peer2Key.Public.String(),
+				AllowedIPs: []string{"100.87.0.4/32"}, KeepaliveSec: 25},
+		},
+	}
+
+	a.lookupEndpoint = func(_ context.Context, _ string) (netip.AddrPort, error) {
+		if err := a.applyNetmap(nm2); err != nil {
+			t.Errorf("concurrent applyNetmap(nm2): %v", err)
+		}
+		return netip.MustParseAddrPort("203.0.113.1:51820"), nil
+	}
+
+	a.probeStep(time.Now())
+
+	if a.nm != nm2 {
+		t.Fatalf("probeStep overwrote newer netmap: got v%d, want v%d", a.nm.Version, nm2.Version)
+	}
+	if len(dev.applied) != 3 {
+		t.Fatalf("expected 3 peers from nm2, got %d: %+v", len(dev.applied), dev.applied)
+	}
+	if pc := appliedPeer(t, dev, peerPub); pc.Endpoint != "192.168.1.7:51820" {
+		t.Fatalf("probe candidate not applied on nm2: %+v", pc)
+	}
+	if hub := appliedPeer(t, dev, nm2.Peers[0].WGPublicKey); hub.Endpoint != "203.0.113.2:51820" {
+		t.Fatalf("hub endpoint reverted to stale nm1: %+v", hub)
+	}
+	// Only applyNetmap(nm2) should call SyncRoutes; probeStep's applyPeersOnly must not.
+	if dev.syncRoutesCalls != 1 {
+		t.Fatalf("SyncRoutes called %d times, want 1 (only from applyNetmap)", dev.syncRoutesCalls)
+	}
+}
+
+func TestApplyNetmapDNSOutsideApplyMuAndFallback(t *testing.T) {
+	a, dev, nm1, _ := testAgent(t)
+	nm1.Peers[0].Endpoint = "hub.example:51820"
+
+	a.lookupEndpoint = func(_ context.Context, _ string) (netip.AddrPort, error) {
+		if !a.applyMu.TryLock() {
+			t.Error("applyMu must not be held during DNS lookup")
+		} else {
+			a.applyMu.Unlock()
+		}
+		return netip.MustParseAddrPort("203.0.113.10:51820"), nil
+	}
+	if err := a.applyNetmap(nm1); err != nil {
+		t.Fatal(err)
+	}
+	if hub := appliedPeer(t, dev, nm1.Peers[0].WGPublicKey); hub.Endpoint != "203.0.113.10:51820" {
+		t.Fatalf("hub endpoint = %q, want 203.0.113.10:51820", hub.Endpoint)
+	}
+
+	// Temporary DNS outage must fall back to the last resolved IP.
+	nm2 := *nm1
+	nm2.Version = 2
+	a.lookupEndpoint = func(_ context.Context, _ string) (netip.AddrPort, error) {
+		return netip.AddrPort{}, errors.New("dns timeout")
+	}
+	if err := a.applyNetmap(&nm2); err != nil {
+		t.Fatalf("expected DNS cache fallback, got error: %v", err)
+	}
+	if hub := appliedPeer(t, dev, nm1.Peers[0].WGPublicKey); hub.Endpoint != "203.0.113.10:51820" {
+		t.Fatalf("fallback hub endpoint = %q, want 203.0.113.10:51820", hub.Endpoint)
+	}
+
+	// If a newer netmap lands while DNS is resolving for an older one, the older
+	// apply must not overwrite the newer netmap after acquiring applyMu.
+	nmNew := *nm1
+	nmNew.Version = 3
+	nmNew.Peers = append([]api.Peer{}, nm1.Peers...)
+	nmNew.Peers[0].Endpoint = "203.0.113.30:51820"
+
+	nmOld := *nm1
+	nmOld.Version = 2
+	a.lookupEndpoint = func(_ context.Context, _ string) (netip.AddrPort, error) {
+		if err := a.applyNetmap(&nmNew); err != nil {
+			t.Errorf("applyNetmap(nmNew): %v", err)
+		}
+		return netip.MustParseAddrPort("203.0.113.20:51820"), nil
+	}
+	if err := a.applyNetmap(&nmOld); err != nil {
+		t.Fatal(err)
+	}
+	if a.nm.Version != 3 {
+		t.Fatalf("stale netmap overwrote v3: got v%d", a.nm.Version)
+	}
+	if hub := appliedPeer(t, dev, nm1.Peers[0].WGPublicKey); hub.Endpoint != "203.0.113.30:51820" {
+		t.Fatalf("hub endpoint overwritten by stale map: %+v", hub)
 	}
 }

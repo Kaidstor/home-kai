@@ -5,6 +5,8 @@ package wgdev
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
@@ -126,5 +128,194 @@ func TestParseUAPIPeers(t *testing.T) {
 	}
 	if peers[1].PublicKey != k2.PublicKey() || peers[1].Endpoint != "" || !peers[1].LastHandshake.IsZero() {
 		t.Fatalf("peer 1: %+v", peers[1])
+	}
+}
+
+func newTestDarwinDevice(t *testing.T) *darwinDevice {
+	t.Helper()
+	priv, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	binds := bindtest.NewChannelBinds()
+	tun := tuntest.NewChannelTUN()
+	d := &darwinDevice{
+		dev:     device.NewDevice(tun.TUN(), binds[0], device.NewLogger(device.LogLevelSilent, "")),
+		applied: map[wgtypes.Key]appliedPeer{},
+	}
+	t.Cleanup(d.dev.Close)
+	if err := d.dev.IpcSet("private_key=" + hex.EncodeToString(priv[:]) + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.dev.Up(); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func TestDarwinApplyPeersSkipsUnchangedAndPreservesRoamedEndpoint(t *testing.T) {
+	d := newTestDarwinDevice(t)
+	k, _ := wgtypes.GeneratePrivateKey()
+	pub := k.PublicKey()
+	peer := PeerConfig{
+		PublicKey:  pub,
+		Endpoint:   "127.0.0.1:51820",
+		AllowedIPs: []netip.Prefix{netip.MustParsePrefix("100.87.0.8/32")},
+		Keepalive:  25 * time.Second,
+	}
+	if err := d.ApplyPeers([]PeerConfig{peer}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate WireGuard roaming to a new source port.
+	if err := d.dev.IpcSet(fmt.Sprintf("public_key=%s\nendpoint=127.0.0.1:44444\n", hex.EncodeToString(pub[:]))); err != nil {
+		t.Fatal(err)
+	}
+
+	ipcCalls := 0
+	d.ipcSet = func(s string) error {
+		ipcCalls++
+		return d.dev.IpcSet(s)
+	}
+
+	// Unchanged peer must not invoke IpcSet and must keep the roamed endpoint.
+	if err := d.ApplyPeers([]PeerConfig{peer}); err != nil {
+		t.Fatal(err)
+	}
+	if ipcCalls != 0 {
+		t.Fatalf("unchanged ApplyPeers invoked IpcSet %d times, want 0", ipcCalls)
+	}
+	got, err := d.Peers()
+	if err != nil || len(got) != 1 || got[0].Endpoint != "127.0.0.1:44444" {
+		t.Fatalf("roamed endpoint lost after unchanged apply: %+v, %v", got, err)
+	}
+
+	// Updating only AllowedIPs must not overwrite the roamed endpoint.
+	peer.AllowedIPs = []netip.Prefix{
+		netip.MustParsePrefix("10.10.0.5/24"),
+		netip.MustParsePrefix("100.87.0.8/32"),
+	}
+	if err := d.ApplyPeers([]PeerConfig{peer}); err != nil {
+		t.Fatal(err)
+	}
+	if ipcCalls != 1 {
+		t.Fatalf("expected 1 IpcSet call after AllowedIPs change, got %d", ipcCalls)
+	}
+	got, err = d.Peers()
+	if err != nil || len(got) != 1 || got[0].Endpoint != "127.0.0.1:44444" {
+		t.Fatalf("roamed endpoint overwritten on AllowedIPs update: %+v, %v", got, err)
+	}
+
+	// Reordered/unmasked equivalent AllowedIPs must still be a no-op.
+	peer.AllowedIPs = []netip.Prefix{
+		netip.MustParsePrefix("100.87.0.8/32"),
+		netip.MustParsePrefix("10.10.0.0/24"),
+	}
+	if err := d.ApplyPeers([]PeerConfig{peer}); err != nil {
+		t.Fatal(err)
+	}
+	if ipcCalls != 1 {
+		t.Fatalf("equivalent AllowedIPs invoked IpcSet (%d calls)", ipcCalls)
+	}
+
+	// Demotion must immediately clear AllowedIPs and disable keepalive.
+	peer.Endpoint = ""
+	peer.AllowedIPs = nil
+	peer.Keepalive = 0
+	if err := d.ApplyPeers([]PeerConfig{peer}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := d.dev.IpcGet()
+	if err != nil || strings.Contains(raw, "allowed_ip=") || !strings.Contains(raw, "persistent_keepalive_interval=0\n") {
+		t.Fatalf("demotion did not clear allowed IPs and keepalive: err=%v raw=%q", err, raw)
+	}
+}
+
+func TestDarwinApplyPeersErrorInvalidatesCache(t *testing.T) {
+	d := newTestDarwinDevice(t)
+	k, _ := wgtypes.GeneratePrivateKey()
+	initial := PeerConfig{
+		PublicKey:  k.PublicKey(),
+		Endpoint:   "198.51.100.1:51820",
+		AllowedIPs: []netip.Prefix{netip.MustParsePrefix("100.87.0.8/32")},
+		Keepalive:  25 * time.Second,
+	}
+	if err := d.ApplyPeers([]PeerConfig{initial}); err != nil {
+		t.Fatal(err)
+	}
+
+	d.ipcSet = func(string) error { return errors.New("uapi write failed") }
+	updated := initial
+	updated.Keepalive = 10 * time.Second
+	if err := d.ApplyPeers([]PeerConfig{updated}); err == nil {
+		t.Fatal("expected IpcSet error")
+	}
+
+	ipcCalls := 0
+	var lastUAPI string
+	d.ipcSet = func(s string) error {
+		ipcCalls++
+		lastUAPI = s
+		return d.dev.IpcSet(s)
+	}
+	// Even re-applying the pre-error config must reconcile in full because the
+	// failed IpcSet may have left partial state on the device.
+	if err := d.ApplyPeers([]PeerConfig{initial}); err != nil {
+		t.Fatal(err)
+	}
+	if ipcCalls != 1 {
+		t.Fatalf("expected full reconcile after error, got %d IpcSet calls", ipcCalls)
+	}
+	if !strings.Contains(lastUAPI, "replace_allowed_ips=true\n") || !strings.Contains(lastUAPI, "persistent_keepalive_interval=25\n") {
+		t.Fatalf("expected full peer config after cache invalidation, got:\n%s", lastUAPI)
+	}
+}
+
+func BenchmarkApplyPeersUnchanged(b *testing.B) {
+	for _, n := range []int{10, 100} {
+		b.Run(fmt.Sprintf("peers=%d", n), func(b *testing.B) {
+			binds := bindtest.NewChannelBinds()
+			priv, err := wgtypes.GeneratePrivateKey()
+			if err != nil {
+				b.Fatal(err)
+			}
+			tun := tuntest.NewChannelTUN()
+			dev := &darwinDevice{dev: device.NewDevice(tun.TUN(), binds[0], device.NewLogger(device.LogLevelSilent, ""))}
+			if err := dev.dev.IpcSet("private_key=" + hex.EncodeToString(priv[:]) + "\n"); err != nil {
+				dev.dev.Close()
+				b.Fatal(err)
+			}
+			if err := dev.dev.Up(); err != nil {
+				dev.dev.Close()
+				b.Fatal(err)
+			}
+			peers := make([]PeerConfig, n)
+			for i := range n {
+				k, err := wgtypes.GeneratePrivateKey()
+				if err != nil {
+					dev.dev.Close()
+					b.Fatal(err)
+				}
+				peers[i] = PeerConfig{
+					PublicKey:  k.PublicKey(),
+					Endpoint:   fmt.Sprintf("198.51.100.%d:51820", (i%250)+1),
+					AllowedIPs: []netip.Prefix{netip.MustParsePrefix(fmt.Sprintf("100.87.%d.%d/32", i/250, (i%250)+1))},
+					Keepalive:  25 * time.Second,
+				}
+			}
+			if err := dev.ApplyPeers(peers); err != nil {
+				dev.dev.Close()
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if err := dev.ApplyPeers(peers); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			dev.dev.Close()
+		})
 	}
 }

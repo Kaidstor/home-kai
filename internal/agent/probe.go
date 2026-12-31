@@ -124,9 +124,13 @@ const maxCandidates = 8
 
 // validCandidates keeps only literal ip:port endpoints worth dialling —
 // defense in depth against a coordinator handing out hostnames, loopback or
-// an unbounded list.
+// an unbounded list. At least one slot is reserved for a public (non-private)
+// reflexive endpoint so local LAN interfaces cannot evict it.
 func validCandidates(in []string) []string {
 	var out []string
+	seen := make(map[string]struct{}, len(in))
+	hasPublic := false
+	var firstPublic string
 	for _, c := range in {
 		ap, err := netip.ParseAddrPort(c)
 		if err != nil || ap.Port() == 0 {
@@ -136,10 +140,23 @@ func validCandidates(in []string) []string {
 		if ip.IsLoopback() || ip.IsMulticast() || ip.IsUnspecified() {
 			continue
 		}
-		out = append(out, c)
-		if len(out) == maxCandidates {
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		pub := !ip.IsPrivate() && !ip.IsLinkLocalUnicast()
+		if len(out) < maxCandidates {
+			out = append(out, c)
+			if pub {
+				hasPublic = true
+			}
+		} else if !hasPublic && pub {
+			firstPublic = c
 			break
 		}
+	}
+	if !hasPublic && firstPublic != "" {
+		out[len(out)-1] = firstPublic
 	}
 	return out
 }
@@ -226,11 +243,11 @@ func (a *Agent) probeStep(now time.Time) {
 			}
 		}
 	}
-	nm := a.nm
+	hasNM := a.nm != nil
 	a.mu.Unlock()
 
-	if changed && nm != nil {
-		if err := a.applyNetmap(nm); err != nil {
+	if changed && hasNM {
+		if err := a.applyPeersOnly(); err != nil {
 			a.log.Error("probe: reapplying peers failed", "err", err)
 		}
 	}

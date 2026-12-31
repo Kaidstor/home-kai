@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	statusInterval = 60 * time.Second
-	backoffMax     = 60 * time.Second
+	statusInterval    = 60 * time.Second
+	backoffMax        = 60 * time.Second
+	dnsResolveTimeout = 5 * time.Second
 )
 
 // Enroll registers this machine with the coordinator and writes the state
@@ -119,6 +120,16 @@ type Agent struct {
 	// pubMu guards the hub's public TCP forwarders (funnel).
 	pubMu      sync.Mutex
 	forwarders map[int]*forwarder
+
+	// dnsMu guards dnsCache, which holds the last resolved literal "ip:port"
+	// for each hostname endpoint as a fallback during temporary DNS outages.
+	dnsMu    sync.Mutex
+	dnsCache map[string]string
+
+	// Test hooks; nil uses production defaults.
+	fetchNetmap    func(ctx context.Context, since int64) (*api.Netmap, error)
+	syncWait       func(ctx context.Context, d time.Duration) bool
+	lookupEndpoint func(ctx context.Context, endpoint string) (netip.AddrPort, error)
 }
 
 func New(st *State, statePath string, log *slog.Logger) (*Agent, error) {
@@ -185,7 +196,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	defer a.teardownNATRules()
 	if a.st.Netmap != nil {
-		if err := a.applyNetmap(a.st.Netmap); err != nil {
+		if err := a.applyNetmapContext(ctx, a.st.Netmap); err != nil {
 			a.log.Warn("applying cached netmap failed", "err", err)
 		} else {
 			a.log.Info("cached netmap applied", "version", a.st.Netmap.Version, "peers", len(a.st.Netmap.Peers))
@@ -234,45 +245,178 @@ func (a *Agent) Run(ctx context.Context) error {
 // syncLoop long-polls the netmap with jittered backoff on failure.
 func (a *Agent) syncLoop(ctx context.Context) {
 	backoff := time.Second
+	wait := func(d time.Duration) bool {
+		if a.syncWait != nil {
+			return a.syncWait(ctx, d)
+		}
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	fetch := a.fetchNetmap
+	if fetch == nil {
+		fetch = a.client.Netmap
+	}
 	for ctx.Err() == nil {
+		a.applyMu.Lock()
 		since := int64(0)
 		if a.st.Netmap != nil {
 			since = a.st.Netmap.Version
 		}
-		nm, err := a.client.Netmap(ctx, since)
+		a.applyMu.Unlock()
+
+		nm, err := fetch(ctx, since)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			a.log.Warn("netmap sync failed", "err", err, "retry_in", backoff)
-			select {
-			case <-time.After(backoff + time.Duration(rand.Int64N(int64(backoff/2+1)))):
-			case <-ctx.Done():
+			delay := backoff + time.Duration(rand.Int64N(int64(backoff/2+1)))
+			if !wait(delay) {
+				return
+			}
+			backoff = min(backoff*2, backoffMax)
+			continue
+		}
+		if nm == nil {
+			backoff = time.Second
+			continue // 304, poll again
+		}
+		if err := a.applyNetmapContext(ctx, nm); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			a.log.Error("netmap apply failed", "version", nm.Version, "err", err, "retry_in", backoff)
+			delay := backoff + time.Duration(rand.Int64N(int64(backoff/2+1)))
+			if !wait(delay) {
 				return
 			}
 			backoff = min(backoff*2, backoffMax)
 			continue
 		}
 		backoff = time.Second
-		if nm == nil {
-			continue // 304, poll again
-		}
-		if err := a.applyNetmap(nm); err != nil {
-			a.log.Error("netmap apply failed", "version", nm.Version, "err", err)
-			continue
-		}
 		a.log.Info("netmap applied", "version", nm.Version, "peers", len(nm.Peers))
 	}
 }
 
+func (a *Agent) resolveEndpoint(ctx context.Context, endpoint string, preferCache bool) (string, error) {
+	if endpoint == "" {
+		return "", nil
+	}
+	if ap, err := netip.ParseAddrPort(endpoint); err == nil {
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String(), nil
+	}
+	if preferCache {
+		a.dnsMu.Lock()
+		cached, ok := a.dnsCache[endpoint]
+		a.dnsMu.Unlock()
+		if ok {
+			return cached, nil
+		}
+	}
+	rctx, cancel := context.WithTimeout(ctx, dnsResolveTimeout)
+	defer cancel()
+	lookup := a.lookupEndpoint
+	if lookup == nil {
+		lookup = wgdev.ResolveEndpoint
+	}
+	ap, err := lookup(rctx, endpoint)
+	if err == nil {
+		resolved := ap.String()
+		a.dnsMu.Lock()
+		if a.dnsCache == nil {
+			a.dnsCache = map[string]string{}
+		}
+		a.dnsCache[endpoint] = resolved
+		a.dnsMu.Unlock()
+		return resolved, nil
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	a.dnsMu.Lock()
+	cached, ok := a.dnsCache[endpoint]
+	a.dnsMu.Unlock()
+	if ok {
+		a.log.Warn("endpoint DNS resolve failed — using cached IP", "endpoint", endpoint, "cached", cached, "err", err)
+		return cached, nil
+	}
+	return "", err
+}
+
+func (a *Agent) resolvePeerEndpoints(ctx context.Context, peers []api.Peer, preferCache bool) (map[string]string, error) {
+	var resolved map[string]string
+	for _, p := range peers {
+		if p.Endpoint == "" {
+			continue
+		}
+		if _, err := netip.ParseAddrPort(p.Endpoint); err == nil {
+			continue
+		}
+		if resolved != nil {
+			if _, ok := resolved[p.Endpoint]; ok {
+				continue
+			}
+		}
+		ipPort, err := a.resolveEndpoint(ctx, p.Endpoint, preferCache)
+		if err != nil {
+			return nil, err
+		}
+		if resolved == nil {
+			resolved = map[string]string{}
+		}
+		resolved[p.Endpoint] = ipPort
+	}
+	return resolved, nil
+}
+
+func hasUnresolvedEndpoint(peers []api.Peer, resolved map[string]string) bool {
+	for _, p := range peers {
+		if p.Endpoint == "" {
+			continue
+		}
+		if _, err := netip.ParseAddrPort(p.Endpoint); err == nil {
+			continue
+		}
+		if _, ok := resolved[p.Endpoint]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
 // applyNetmap makes the whole node state match nm: WG peers, OS routes,
 // /etc/hosts, publishes, ACL filter, DNS records and the state-file cache.
-// Serialized by applyMu — it is called both from the sync loop and from the
-// probe loop, and its side effects (device config, tmp-and-rename file
-// writes, iptables) must never interleave.
+// Hostname endpoints are resolved before taking applyMu so DNS stalls never
+// block probes, rekeys or certificate renewals.
 func (a *Agent) applyNetmap(nm *api.Netmap) error {
+	return a.applyNetmapContext(context.Background(), nm)
+}
+
+func (a *Agent) applyNetmapContext(ctx context.Context, nm *api.Netmap) error {
+	var resolved map[string]string
+	if a.st.Transport != "kktun" {
+		var err error
+		resolved, err = a.resolvePeerEndpoints(ctx, nm.Peers, false)
+		if err != nil {
+			return err
+		}
+	}
+
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
+
+	a.mu.Lock()
+	stale := a.nm != nil && nm.Version > 0 && a.nm.Version > nm.Version
+	a.mu.Unlock()
+	if stale {
+		return nil
+	}
 
 	if !a.overlay.IsValid() { // Run sets it; direct construction (tests) may not
 		var err error
@@ -284,19 +428,21 @@ func (a *Agent) applyNetmap(nm *api.Netmap) error {
 		return err
 	}
 	a.mu.Lock()
-	a.nm = nm
 	if a.st.Transport == "kktun" {
+		a.nm = nm
 		a.mu.Unlock()
 		a.syncHosts(nm.Hosts)
 		a.st.Netmap = nm
 		return a.st.Save(a.statePath)
 	}
 	a.syncProbes(nm)
-	peers, subnetRoutes, err := a.composePeers(nm, a.overlay)
-	a.mu.Unlock()
+	peers, subnetRoutes, err := a.composePeers(nm, a.overlay, resolved)
 	if err != nil {
+		a.mu.Unlock()
 		return err
 	}
+	a.nm = nm
+	a.mu.Unlock()
 	if err := a.dev.ApplyPeers(peers); err != nil {
 		return err
 	}
@@ -313,7 +459,7 @@ func (a *Agent) applyNetmap(nm *api.Netmap) error {
 	}
 	a.syncFilter(nm)
 	// Cache the netmap so the data plane comes back after a reboot even with
-	// the coordinator down. Probe-triggered re-applies reuse the cached map.
+	// the coordinator down.
 	if a.st.Netmap != nm {
 		a.st.Netmap = nm
 		if a.statePath != "" { // agents without a state file (tests) skip persistence
@@ -323,6 +469,58 @@ func (a *Agent) applyNetmap(nm *api.Netmap) error {
 		}
 	}
 	return nil
+}
+
+// applyPeersOnly recomposes and applies WireGuard peers from the latest
+// already-verified a.nm and current prober state without re-running lock
+// checks, routes, hosts or ACL filters.
+func (a *Agent) applyPeersOnly() error {
+	if a.dev == nil || a.st.Transport == "kktun" {
+		return nil
+	}
+	var resolved map[string]string
+	for {
+		a.mu.Lock()
+		nm := a.nm
+		a.mu.Unlock()
+		if nm == nil {
+			return nil
+		}
+		var err error
+		resolved, err = a.resolvePeerEndpoints(context.Background(), nm.Peers, true)
+		if err != nil {
+			return err
+		}
+
+		a.applyMu.Lock()
+		if !a.overlay.IsValid() {
+			if a.overlay, err = netip.ParsePrefix(a.st.OverlayCIDR); err != nil {
+				a.applyMu.Unlock()
+				return err
+			}
+		}
+		a.mu.Lock()
+		cur := a.nm
+		if cur == nil {
+			a.mu.Unlock()
+			a.applyMu.Unlock()
+			return nil
+		}
+		if cur != nm && hasUnresolvedEndpoint(cur.Peers, resolved) {
+			a.mu.Unlock()
+			a.applyMu.Unlock()
+			continue
+		}
+		peers, _, err := a.composePeers(cur, a.overlay, resolved)
+		a.mu.Unlock()
+		if err != nil {
+			a.applyMu.Unlock()
+			return err
+		}
+		err = a.dev.ApplyPeers(peers)
+		a.applyMu.Unlock()
+		return err
+	}
 }
 
 // syncFilter applies the ACL rule set only when it differs from the last
@@ -355,7 +553,7 @@ func (a *Agent) syncFilter(nm *api.Netmap) {
 // (other spokes) get their /32 only once a direct path is confirmed — until
 // then empty AllowedIPs keep their traffic on the hub while handshakes still
 // punch. Callers hold a.mu.
-func (a *Agent) composePeers(nm *api.Netmap, overlay netip.Prefix) ([]wgdev.PeerConfig, []netip.Prefix, error) {
+func (a *Agent) composePeers(nm *api.Netmap, overlay netip.Prefix, resolved map[string]string) ([]wgdev.PeerConfig, []netip.Prefix, error) {
 	peers := make([]wgdev.PeerConfig, 0, len(nm.Peers))
 	var subnetRoutes []netip.Prefix
 	for _, p := range nm.Peers {
@@ -363,9 +561,13 @@ func (a *Agent) composePeers(nm *api.Netmap, overlay netip.Prefix) ([]wgdev.Peer
 		if err != nil {
 			return nil, nil, fmt.Errorf("peer %s: bad key: %w", p.Hostname, err)
 		}
+		ep := p.Endpoint
+		if ipPort, ok := resolved[ep]; ok {
+			ep = ipPort
+		}
 		pc := wgdev.PeerConfig{
 			PublicKey: key,
-			Endpoint:  p.Endpoint,
+			Endpoint:  ep,
 			Keepalive: time.Duration(p.KeepaliveSec) * time.Second,
 		}
 		allowed := p.AllowedIPs

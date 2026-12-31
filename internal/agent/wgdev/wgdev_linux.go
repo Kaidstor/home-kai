@@ -17,9 +17,12 @@ const linkName = "kai0"
 
 // linuxDevice drives kernel WireGuard (kernel >= 5.6) via netlink + wgctrl.
 type linuxDevice struct {
-	link   netlink.Link
-	wg     *wgctrl.Client
-	routes map[string]bool // extra subnet routes currently installed
+	link      netlink.Link
+	wg        *wgctrl.Client
+	routes    map[string]bool // extra subnet routes currently installed
+	applied   map[wgtypes.Key]appliedPeer
+	configure func(wgtypes.Config) error // test hooks; nil uses kernel netlink
+	peersFn   func() ([]PeerStatus, error)
 }
 
 func platformUp(cfg Config) (Device, error) {
@@ -80,7 +83,7 @@ func platformUp(cfg Config) (Device, error) {
 		cleanup()
 		return nil, fmt.Errorf("route %s: %w", cfg.OverlayNet, err)
 	}
-	return &linuxDevice{link: wgLink, wg: wg, routes: map[string]bool{}}, nil
+	return &linuxDevice{link: wgLink, wg: wg, routes: map[string]bool{}, applied: map[wgtypes.Key]appliedPeer{}}, nil
 }
 
 func (d *linuxDevice) Name() string { return linkName }
@@ -158,11 +161,29 @@ func (d *linuxDevice) ApplyPeers(peers []PeerConfig) error {
 	if err != nil {
 		return err
 	}
-	cfgs, err := toWGPeerConfigs(peers, current)
+	cfgs, next, err := diffWGPeerConfigs(peers, current, d.applied)
 	if err != nil {
 		return err
 	}
-	return d.wg.ConfigureDevice(linkName, wgtypes.Config{Peers: cfgs})
+	if len(cfgs) == 0 {
+		d.applied = next
+		return nil
+	}
+	cfg := wgtypes.Config{Peers: cfgs}
+	var setErr error
+	if d.configure != nil {
+		setErr = d.configure(cfg)
+	} else {
+		setErr = d.wg.ConfigureDevice(linkName, cfg)
+	}
+	if setErr != nil {
+		// Partial configuration leaves kernel state unknown; force full
+		// reconciliation on the next call.
+		clear(d.applied)
+		return setErr
+	}
+	d.applied = next
+	return nil
 }
 
 func (d *linuxDevice) SetPrivateKey(key wgtypes.Key) error {
@@ -170,6 +191,9 @@ func (d *linuxDevice) SetPrivateKey(key wgtypes.Key) error {
 }
 
 func (d *linuxDevice) Peers() ([]PeerStatus, error) {
+	if d.peersFn != nil {
+		return d.peersFn()
+	}
 	dev, err := d.wg.Device(linkName)
 	if err != nil {
 		return nil, err
