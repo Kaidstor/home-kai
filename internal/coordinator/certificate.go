@@ -19,21 +19,44 @@ import (
 	"github.com/kaidstor/home-kai/internal/coordinator/store"
 )
 
+const maxConcurrentIssuances = 4
+
 type certificateIssuer interface {
 	Issue(context.Context, []string, []byte) ([]byte, error)
+}
+
+type cachedCert struct {
+	record certificateRecord
+	leaf   *x509.Certificate
 }
 
 type CertificateService struct {
 	dir          string
 	issuer       certificateIssuer
 	serviceNames map[string][]string
-	mu           sync.Mutex
-	active       bool
+	sem          chan struct{}
+
+	mu     sync.RWMutex
+	active map[string]bool
+	done   map[string]chan struct{}
+	cache  map[string]cachedCert
 }
 
 type certificateRecord struct {
 	Fullchain   []byte    `json:"fullchain"`
 	NextAttempt time.Time `json:"next_attempt"`
+}
+
+func (c *CertificateService) issuanceDone(nodeID string) <-chan struct{} {
+	c.mu.RLock()
+	ch := c.done[nodeID]
+	c.mu.RUnlock()
+	if ch == nil {
+		closed := make(chan struct{})
+		close(closed)
+		return closed
+	}
+	return ch
 }
 
 func (s *Server) EnableCertificates(dir string, issuer certificateIssuer, serviceNames map[string][]string) error {
@@ -46,7 +69,15 @@ func (s *Server) EnableCertificates(dir string, issuer certificateIssuer, servic
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	s.certificates = &CertificateService{dir: dir, issuer: issuer, serviceNames: serviceNames}
+	s.certificates = &CertificateService{
+		dir:          dir,
+		issuer:       issuer,
+		serviceNames: serviceNames,
+		sem:          make(chan struct{}, maxConcurrentIssuances),
+		active:       make(map[string]bool),
+		done:         make(map[string]chan struct{}),
+		cache:        make(map[string]cachedCert),
+	}
 	return nil
 }
 
@@ -90,15 +121,41 @@ func validCSR(der []byte, names []string) (*x509.CertificateRequest, error) {
 	return csr, nil
 }
 
+func matchesLeaf(leaf *x509.Certificate, csr *x509.CertificateRequest) bool {
+	return leaf != nil &&
+		bytes.Equal(leaf.RawSubjectPublicKeyInfo, csr.RawSubjectPublicKeyInfo) &&
+		certificates.SameDNSNames(leaf.DNSNames, csr.DNSNames) &&
+		len(leaf.IPAddresses)+len(leaf.EmailAddresses)+len(leaf.URIs) == 0
+}
+
 func matchesCertificate(chain []byte, csr *x509.CertificateRequest) (*x509.Certificate, error) {
 	leaf, err := certificates.Leaf(chain)
 	if err != nil {
 		return nil, err
 	}
-	if !bytes.Equal(leaf.RawSubjectPublicKeyInfo, csr.RawSubjectPublicKeyInfo) || !certificates.SameDNSNames(leaf.DNSNames, csr.DNSNames) || len(leaf.IPAddresses)+len(leaf.EmailAddresses)+len(leaf.URIs) != 0 {
+	if !matchesLeaf(leaf, csr) {
 		return nil, fmt.Errorf("issued certificate does not match CSR")
 	}
 	return leaf, nil
+}
+
+func loadCertificateFile(path string) (cachedCert, error) {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return cachedCert{}, nil
+	}
+	if err != nil {
+		return cachedCert{}, err
+	}
+	var record certificateRecord
+	if err := json.Unmarshal(data, &record); err != nil {
+		return cachedCert{}, err
+	}
+	var leaf *x509.Certificate
+	if len(record.Fullchain) > 0 {
+		leaf, _ = certificates.Leaf(record.Fullchain)
+	}
+	return cachedCert{record: record, leaf: leaf}, nil
 }
 
 func (s *Server) handleCertificate(w http.ResponseWriter, r *http.Request, node store.Node) {
@@ -123,43 +180,93 @@ func (s *Server) handleCertificate(w http.ResponseWriter, r *http.Request, node 
 		writeErr(w, 400, "CSR must be signed and match the DNS names assigned to the node")
 		return
 	}
-	service.mu.Lock()
-	defer service.mu.Unlock()
+	now := time.Now()
+	service.mu.RLock()
+	entry, cached := service.cache[node.ID]
+	service.mu.RUnlock()
+	if cached && matchesLeaf(entry.leaf, csr) && !certificates.RenewalDue(entry.leaf, now) {
+		writeJSON(w, 200, api.CertificateResponse{FullchainPEM: string(entry.record.Fullchain)})
+		return
+	}
+
 	path := filepath.Join(service.dir, sha256hex(node.ID)+".json")
-	var record certificateRecord
-	data, err := os.ReadFile(path)
-	if err == nil {
-		err = json.Unmarshal(data, &record)
-	}
-	if err != nil && !os.IsNotExist(err) {
-		s.errInternal(w, err)
-		return
-	}
-	if leaf, err := matchesCertificate(record.Fullchain, csr); err == nil && !certificates.RenewalDue(leaf, time.Now()) {
-		writeJSON(w, 200, api.CertificateResponse{FullchainPEM: string(record.Fullchain)})
-		return
-	}
-	if service.active || time.Now().Before(record.NextAttempt) {
-		retry := 30
-		if !service.active {
-			retry = max(30, int(time.Until(record.NextAttempt).Seconds())+1)
+	if !cached {
+		loaded, err := loadCertificateFile(path)
+		if err != nil {
+			s.errInternal(w, err)
+			return
 		}
+		service.mu.Lock()
+		if current, ok := service.cache[node.ID]; ok {
+			entry = current
+		} else {
+			entry = loaded
+			service.cache[node.ID] = loaded
+		}
+	} else {
+		service.mu.Lock()
+		if current, ok := service.cache[node.ID]; ok {
+			entry = current
+		}
+	}
+
+	if matchesLeaf(entry.leaf, csr) && !certificates.RenewalDue(entry.leaf, now) {
+		service.mu.Unlock()
+		writeJSON(w, 200, api.CertificateResponse{FullchainPEM: string(entry.record.Fullchain)})
+		return
+	}
+	if service.active[node.ID] {
+		service.mu.Unlock()
+		writeJSON(w, 202, api.CertificateResponse{RetryAfterSec: 30})
+		return
+	}
+	if now.Before(entry.record.NextAttempt) {
+		retry := max(30, int(time.Until(entry.record.NextAttempt).Seconds())+1)
+		service.mu.Unlock()
 		writeJSON(w, 202, api.CertificateResponse{RetryAfterSec: retry})
 		return
 	}
+	select {
+	case service.sem <- struct{}{}:
+	default:
+		service.mu.Unlock()
+		writeJSON(w, 202, api.CertificateResponse{RetryAfterSec: 30})
+		return
+	}
+	done := make(chan struct{})
+	service.active[node.ID] = true
+	service.done[node.ID] = done
+	nextRecord := entry.record
+	nextRecord.NextAttempt = now.Add(time.Hour)
+	oldLeaf := entry.leaf
+	service.mu.Unlock()
+
+	release := func() {
+		service.mu.Lock()
+		delete(service.active, node.ID)
+		delete(service.done, node.ID)
+		// Release semaphore before closing done so waiters see a free slot immediately.
+		<-service.sem
+		service.mu.Unlock()
+		close(done)
+	}
+
 	// Persist the retry fence before contacting the CA; restarts must not burn its rate limit.
-	record.NextAttempt = time.Now().Add(time.Hour)
-	data, err = json.Marshal(record)
+	data, err := json.Marshal(nextRecord)
 	if err == nil {
 		err = certificates.WriteFile(path, data, 0600)
 	}
 	if err != nil {
+		release()
 		s.errInternal(w, err)
 		return
 	}
-	service.active = true
+	service.mu.Lock()
+	service.cache[node.ID] = cachedCert{record: nextRecord, leaf: oldLeaf}
+	service.mu.Unlock()
+
 	go func() {
-		defer func() { service.mu.Lock(); service.active = false; service.mu.Unlock() }()
+		defer release()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
 		current, err := s.store.NodeByID(node.ID)
@@ -167,8 +274,8 @@ func (s *Server) handleCertificate(w http.ResponseWriter, r *http.Request, node 
 			return
 		}
 		chain, err := service.issuer.Issue(ctx, names, req.CSR)
+		var leaf *x509.Certificate
 		if err == nil {
-			var leaf *x509.Certificate
 			leaf, err = matchesCertificate(chain, csr)
 			if err == nil && certificates.RenewalDue(leaf, time.Now()) {
 				err = fmt.Errorf("CA returned a certificate already due for renewal")
@@ -178,8 +285,8 @@ func (s *Server) handleCertificate(w http.ResponseWriter, r *http.Request, node 
 			s.log.Error("certificate issuance failed", "node", node.Name, "err", err)
 			return
 		}
-		record.Fullchain = chain
-		data, err := json.Marshal(record)
+		issued := certificateRecord{Fullchain: chain, NextAttempt: nextRecord.NextAttempt}
+		data, err := json.Marshal(issued)
 		if err == nil {
 			err = certificates.WriteFile(path, data, 0600)
 		}
@@ -187,6 +294,9 @@ func (s *Server) handleCertificate(w http.ResponseWriter, r *http.Request, node 
 			s.log.Error("certificate cache write failed", "node", node.Name, "err", err)
 			return
 		}
+		service.mu.Lock()
+		service.cache[node.ID] = cachedCert{record: issued, leaf: leaf}
+		service.mu.Unlock()
 		s.logEvent("certificate.issued", node.ID, "Certificate issued for "+node.DNSName)
 	}()
 	writeJSON(w, 202, api.CertificateResponse{RetryAfterSec: 30})
