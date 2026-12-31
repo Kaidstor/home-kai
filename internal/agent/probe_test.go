@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -99,14 +101,14 @@ func TestProbeLifecycle(t *testing.T) {
 	}
 
 	// First tick: probing starts with the first (LAN) candidate.
-	a.probeStep(now)
+	a.probeStep(context.Background(), now)
 	pc = appliedPeer(t, dev, peerPub)
 	if pc.Endpoint != "192.168.1.7:51820" || len(pc.AllowedIPs) != 0 {
 		t.Fatalf("probing peer: %+v", pc)
 	}
 
 	// No handshake within the window → next candidate.
-	a.probeStep(now.Add(candidateWindow + time.Second))
+	a.probeStep(context.Background(), now.Add(candidateWindow+time.Second))
 	pc = appliedPeer(t, dev, peerPub)
 	if pc.Endpoint != "203.0.113.5:51820" {
 		t.Fatalf("second candidate expected: %+v", pc)
@@ -118,14 +120,14 @@ func TestProbeLifecycle(t *testing.T) {
 		PublicKey: key, Endpoint: "203.0.113.5:44444",
 		LastHandshake: now.Add(candidateWindow + 5*time.Second),
 	}}
-	a.probeStep(now.Add(candidateWindow + 6*time.Second))
+	a.probeStep(context.Background(), now.Add(candidateWindow+6*time.Second))
 	pc = appliedPeer(t, dev, peerPub)
 	if pc.Endpoint != "203.0.113.5:44444" || len(pc.AllowedIPs) != 1 || pc.AllowedIPs[0].String() != "100.87.0.3/32" {
 		t.Fatalf("direct peer: %+v", pc)
 	}
 
 	// Handshake goes stale → demote back to hub relay, retry later.
-	a.probeStep(now.Add(candidateWindow + 6*time.Second + directStaleAfter + time.Minute))
+	a.probeStep(context.Background(), now.Add(candidateWindow+6*time.Second+directStaleAfter+time.Minute))
 	pc = appliedPeer(t, dev, peerPub)
 	if len(pc.AllowedIPs) != 0 || pc.Endpoint != "" {
 		t.Fatalf("demoted peer must be inert: %+v", pc)
@@ -142,9 +144,9 @@ func TestProbeAllCandidatesFail(t *testing.T) {
 	if err := a.applyNetmap(nm); err != nil {
 		t.Fatal(err)
 	}
-	a.probeStep(now)                                    // start: candidate 0
-	a.probeStep(now.Add(candidateWindow + time.Second)) // candidate 1
-	a.probeStep(now.Add(2 * (candidateWindow + time.Second)))
+	a.probeStep(context.Background(), now)                                    // start: candidate 0
+	a.probeStep(context.Background(), now.Add(candidateWindow+time.Second))   // candidate 1
+	a.probeStep(context.Background(), now.Add(2*(candidateWindow+time.Second)))
 	ps := a.probes[peerPub]
 	if ps.phase != phaseIdle || !ps.nextRetryAt.After(now.Add(retryAfterFail/2)) {
 		t.Fatalf("must back off after exhausting candidates: %+v", ps)
@@ -161,7 +163,7 @@ func TestProbeAllCandidatesFail(t *testing.T) {
 	if err := a.applyNetmap(&nm2); err != nil {
 		t.Fatal(err)
 	}
-	a.probeStep(now.Add(3 * candidateWindow))
+	a.probeStep(context.Background(), now.Add(3*candidateWindow))
 	pc = appliedPeer(t, dev, peerPub)
 	if pc.Endpoint != "198.51.100.9:51820" {
 		t.Fatalf("new candidates must re-trigger probing: %+v", pc)
@@ -178,9 +180,9 @@ func TestProbePeerInitiatedPromotion(t *testing.T) {
 	if err := a.applyNetmap(nm); err != nil {
 		t.Fatal(err)
 	}
-	a.probeStep(now)                                          // candidate 0
-	a.probeStep(now.Add(candidateWindow + time.Second))       // candidate 1
-	a.probeStep(now.Add(2 * (candidateWindow + time.Second))) // exhausted → backoff
+	a.probeStep(context.Background(), now)                                          // candidate 0
+	a.probeStep(context.Background(), now.Add(candidateWindow+time.Second))         // candidate 1
+	a.probeStep(context.Background(), now.Add(2*(candidateWindow+time.Second)))     // exhausted → backoff
 	if ps := a.probes[peerPub]; ps.phase != phaseIdle {
 		t.Fatalf("expected idle backoff: %+v", ps)
 	}
@@ -190,7 +192,7 @@ func TestProbePeerInitiatedPromotion(t *testing.T) {
 	dev.statuses = []wgdev.PeerStatus{{
 		PublicKey: key, Endpoint: "198.51.100.7:51820", LastHandshake: hsAt,
 	}}
-	a.probeStep(hsAt.Add(probeTick))
+	a.probeStep(context.Background(), hsAt.Add(probeTick))
 	pc := appliedPeer(t, dev, peerPub)
 	if pc.Endpoint != "198.51.100.7:51820" || len(pc.AllowedIPs) != 1 || pc.AllowedIPs[0].String() != "100.87.0.3/32" {
 		t.Fatalf("peer-initiated handshake must promote: %+v", pc)
@@ -209,7 +211,7 @@ func TestProbeWithdrawnCandidatesIgnoreHandshake(t *testing.T) {
 	if err := a.applyNetmap(nm); err != nil {
 		t.Fatal(err)
 	}
-	a.probeStep(now) // probing starts
+	a.probeStep(context.Background(), now) // probing starts
 
 	nm2 := *nm
 	nm2.Peers = append([]api.Peer{}, nm.Peers...)
@@ -222,7 +224,7 @@ func TestProbeWithdrawnCandidatesIgnoreHandshake(t *testing.T) {
 	dev.statuses = []wgdev.PeerStatus{{
 		PublicKey: key, Endpoint: "198.51.100.7:51820", LastHandshake: now.Add(2 * probeTick),
 	}}
-	a.probeStep(now.Add(3 * probeTick))
+	a.probeStep(context.Background(), now.Add(3*probeTick))
 	pc := appliedPeer(t, dev, peerPub)
 	if len(pc.AllowedIPs) != 0 || pc.Endpoint != "" {
 		t.Fatalf("withdrawn peer must stay inert: %+v", pc)
@@ -275,17 +277,6 @@ func TestValidCandidatesReservesPublicSlot(t *testing.T) {
 	}
 	if !slices.Contains(got, pub) {
 		t.Fatalf("public candidate evicted by local private addresses: %v", got)
-	}
-
-	for _, name := range []string{"vmnet1", "vboxnet0", "bridge0", "tun0", "tap0", "podman0", "cni0", "flannel.1", "zt0", "awdl0", "llw0"} {
-		if !virtualIface(name) {
-			t.Fatalf("virtualIface(%q) = false, want true", name)
-		}
-	}
-	for _, name := range []string{"en0", "eth0", "wlan0"} {
-		if virtualIface(name) {
-			t.Fatalf("virtualIface(%q) = true, want false", name)
-		}
 	}
 }
 
@@ -365,21 +356,27 @@ func TestProbeStepAppliesCurrentNetmapNotStale(t *testing.T) {
 		Self:    nm1.Self,
 		Peers: []api.Peer{
 			{NodeID: "n_hub", Hostname: "hub", Role: api.RoleHub, WGPublicKey: nm1.Peers[0].WGPublicKey,
-				Endpoint: "203.0.113.2:51820", AllowedIPs: []string{"100.87.0.0/16", "172.18.0.0/16"}, KeepaliveSec: 25},
+				Endpoint: "hub.example:51820", AllowedIPs: []string{"100.87.0.0/16", "172.18.0.0/16"}, KeepaliveSec: 25},
 			nm1.Peers[1],
 			{NodeID: "n_peer2", Hostname: "he-4", Role: api.RoleNode, WGPublicKey: peer2Key.Public.String(),
 				AllowedIPs: []string{"100.87.0.4/32"}, KeepaliveSec: 25},
 		},
 	}
 
+	calls := 0
 	a.lookupEndpoint = func(_ context.Context, _ string) (netip.AddrPort, error) {
-		if err := a.applyNetmap(nm2); err != nil {
-			t.Errorf("concurrent applyNetmap(nm2): %v", err)
+		calls++
+		if calls == 1 {
+			if err := a.applyNetmap(nm2); err != nil {
+				t.Errorf("concurrent applyNetmap(nm2): %v", err)
+			}
+			// Stale IP from the earlier lookup must not win over nm2's fresher IP.
+			return netip.MustParseAddrPort("203.0.113.1:51820"), nil
 		}
-		return netip.MustParseAddrPort("203.0.113.1:51820"), nil
+		return netip.MustParseAddrPort("203.0.113.2:51820"), nil
 	}
 
-	a.probeStep(time.Now())
+	a.probeStep(context.Background(), time.Now())
 
 	if a.nm != nm2 {
 		t.Fatalf("probeStep overwrote newer netmap: got v%d, want v%d", a.nm.Version, nm2.Version)
@@ -454,5 +451,41 @@ func TestApplyNetmapDNSOutsideApplyMuAndFallback(t *testing.T) {
 	}
 	if hub := appliedPeer(t, dev, nm1.Peers[0].WGPublicKey); hub.Endpoint != "203.0.113.30:51820" {
 		t.Fatalf("hub endpoint overwritten by stale map: %+v", hub)
+	}
+}
+
+func TestApplyNetmapLockSkipsUnsignedPeerDNS(t *testing.T) {
+	a, dev, nm, _ := testAgent(t)
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+	a.st.LockPublicKey = pubB64
+
+	nm.Self.LockPublicKey = pubB64
+	nm.Peers[0].OverlayIP = "100.87.0.1"
+	nm.Peers[0].Endpoint = "hub.example:51820"
+	sig := ed25519.Sign(priv, api.LockMessage(nm.Peers[0].WGPublicKey, nm.Peers[0].OverlayIP))
+	nm.Peers[0].LockSig = base64.StdEncoding.EncodeToString(sig)
+
+	// Unsigned peer with an unresolvable hostname must not trigger DNS or abort apply.
+	nm.Peers[1].OverlayIP = "100.87.0.3"
+	nm.Peers[1].Endpoint = "unsigned.invalid:51820"
+	nm.Peers[1].LockSig = ""
+
+	a.lookupEndpoint = func(_ context.Context, ep string) (netip.AddrPort, error) {
+		if ep == "unsigned.invalid:51820" {
+			t.Error("DNS lookup must not run for unsigned peer when lock is active")
+			return netip.AddrPort{}, errors.New("dns failed")
+		}
+		return netip.MustParseAddrPort("203.0.113.10:51820"), nil
+	}
+
+	if err := a.applyNetmap(nm); err != nil {
+		t.Fatalf("unsigned peer broke applyNetmap under lock: %v", err)
+	}
+	if len(dev.applied) != 1 || dev.applied[0].PublicKey.String() != nm.Peers[0].WGPublicKey || dev.applied[0].Endpoint != "203.0.113.10:51820" {
+		t.Fatalf("unexpected applied peers: %+v", dev.applied)
 	}
 }

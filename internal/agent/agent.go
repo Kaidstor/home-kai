@@ -90,6 +90,11 @@ func Enroll(ctx context.Context, coordinatorURL, fingerprint, token string, role
 // Version is stamped via -ldflags at build time.
 var Version = "dev"
 
+type dnsCacheEntry struct {
+	addr string
+	gen  uint64
+}
+
 type Agent struct {
 	connected atomic.Bool
 	DirectHub netip.Addr
@@ -124,7 +129,7 @@ type Agent struct {
 	// dnsMu guards dnsCache, which holds the last resolved literal "ip:port"
 	// for each hostname endpoint as a fallback during temporary DNS outages.
 	dnsMu    sync.Mutex
-	dnsCache map[string]string
+	dnsCache map[string]dnsCacheEntry
 
 	// Test hooks; nil uses production defaults.
 	fetchNetmap    func(ctx context.Context, since int64) (*api.Netmap, error)
@@ -311,13 +316,11 @@ func (a *Agent) resolveEndpoint(ctx context.Context, endpoint string, preferCach
 	if ap, err := netip.ParseAddrPort(endpoint); err == nil {
 		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String(), nil
 	}
-	if preferCache {
-		a.dnsMu.Lock()
-		cached, ok := a.dnsCache[endpoint]
-		a.dnsMu.Unlock()
-		if ok {
-			return cached, nil
-		}
+	a.dnsMu.Lock()
+	entry, hasCached := a.dnsCache[endpoint]
+	a.dnsMu.Unlock()
+	if preferCache && hasCached {
+		return entry.addr, nil
 	}
 	rctx, cancel := context.WithTimeout(ctx, dnsResolveTimeout)
 	defer cancel()
@@ -327,12 +330,15 @@ func (a *Agent) resolveEndpoint(ctx context.Context, endpoint string, preferCach
 	}
 	ap, err := lookup(rctx, endpoint)
 	if err == nil {
-		resolved := ap.String()
+		resolved := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String()
 		a.dnsMu.Lock()
 		if a.dnsCache == nil {
-			a.dnsCache = map[string]string{}
+			a.dnsCache = map[string]dnsCacheEntry{}
 		}
-		a.dnsCache[endpoint] = resolved
+		// Only update if no newer lookup already refreshed this endpoint.
+		if cur := a.dnsCache[endpoint]; cur.gen == entry.gen {
+			a.dnsCache[endpoint] = dnsCacheEntry{addr: resolved, gen: entry.gen + 1}
+		}
 		a.dnsMu.Unlock()
 		return resolved, nil
 	}
@@ -343,13 +349,13 @@ func (a *Agent) resolveEndpoint(ctx context.Context, endpoint string, preferCach
 	cached, ok := a.dnsCache[endpoint]
 	a.dnsMu.Unlock()
 	if ok {
-		a.log.Warn("endpoint DNS resolve failed — using cached IP", "endpoint", endpoint, "cached", cached, "err", err)
-		return cached, nil
+		a.log.Warn("endpoint DNS resolve failed — using cached IP", "endpoint", endpoint, "cached", cached.addr, "err", err)
+		return cached.addr, nil
 	}
 	return "", err
 }
 
-func (a *Agent) resolvePeerEndpoints(ctx context.Context, peers []api.Peer, preferCache bool) (map[string]string, error) {
+func (a *Agent) resolvePeerEndpoints(ctx context.Context, peers []api.Peer, preferCache bool, lockPub ed25519.PublicKey) (map[string]string, error) {
 	var resolved map[string]string
 	for _, p := range peers {
 		if p.Endpoint == "" {
@@ -357,6 +363,13 @@ func (a *Agent) resolvePeerEndpoints(ctx context.Context, peers []api.Peer, pref
 		}
 		if _, err := netip.ParseAddrPort(p.Endpoint); err == nil {
 			continue
+		}
+		if lockPub != nil {
+			sig, err := base64.StdEncoding.DecodeString(p.LockSig)
+			if p.LockSig == "" || err != nil ||
+				!ed25519.Verify(lockPub, api.LockMessage(p.WGPublicKey, p.OverlayIP), sig) {
+				continue
+			}
 		}
 		if resolved != nil {
 			if _, ok := resolved[p.Endpoint]; ok {
@@ -375,19 +388,29 @@ func (a *Agent) resolvePeerEndpoints(ctx context.Context, peers []api.Peer, pref
 	return resolved, nil
 }
 
-func hasUnresolvedEndpoint(peers []api.Peer, resolved map[string]string) bool {
-	for _, p := range peers {
-		if p.Endpoint == "" {
-			continue
-		}
-		if _, err := netip.ParseAddrPort(p.Endpoint); err == nil {
-			continue
-		}
-		if _, ok := resolved[p.Endpoint]; !ok {
-			return true
-		}
+// lockKeyForPreResolve determines the Ed25519 key to filter unsigned peers
+// before pre-resolving DNS outside applyMu (without mutating state or nm).
+// Returns skipResolve=true when enforceLock will reject the netmap outright.
+func (a *Agent) lockKeyForPreResolve(nm *api.Netmap) (pub ed25519.PublicKey, skipResolve bool) {
+	a.applyMu.Lock()
+	pinned := a.st.LockPublicKey
+	a.applyMu.Unlock()
+
+	if pinned != "" && nm.Self.LockPublicKey != "" && nm.Self.LockPublicKey != pinned {
+		return nil, true
 	}
-	return false
+	keyStr := pinned
+	if keyStr == "" {
+		keyStr = nm.Self.LockPublicKey
+	}
+	if keyStr == "" {
+		return nil, false
+	}
+	raw, err := base64.StdEncoding.DecodeString(keyStr)
+	if err != nil || len(raw) != ed25519.PublicKeySize {
+		return nil, true
+	}
+	return ed25519.PublicKey(raw), false
 }
 
 // applyNetmap makes the whole node state match nm: WG peers, OS routes,
@@ -401,10 +424,12 @@ func (a *Agent) applyNetmap(nm *api.Netmap) error {
 func (a *Agent) applyNetmapContext(ctx context.Context, nm *api.Netmap) error {
 	var resolved map[string]string
 	if a.st.Transport != "kktun" {
-		var err error
-		resolved, err = a.resolvePeerEndpoints(ctx, nm.Peers, false)
-		if err != nil {
-			return err
+		if lockPub, skip := a.lockKeyForPreResolve(nm); !skip {
+			var err error
+			resolved, err = a.resolvePeerEndpoints(ctx, nm.Peers, false, lockPub)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -474,11 +499,10 @@ func (a *Agent) applyNetmapContext(ctx context.Context, nm *api.Netmap) error {
 // applyPeersOnly recomposes and applies WireGuard peers from the latest
 // already-verified a.nm and current prober state without re-running lock
 // checks, routes, hosts or ACL filters.
-func (a *Agent) applyPeersOnly() error {
+func (a *Agent) applyPeersOnly(ctx context.Context) error {
 	if a.dev == nil || a.st.Transport == "kktun" {
 		return nil
 	}
-	var resolved map[string]string
 	for {
 		a.mu.Lock()
 		nm := a.nm
@@ -486,8 +510,7 @@ func (a *Agent) applyPeersOnly() error {
 		if nm == nil {
 			return nil
 		}
-		var err error
-		resolved, err = a.resolvePeerEndpoints(context.Background(), nm.Peers, true)
+		resolved, err := a.resolvePeerEndpoints(ctx, nm.Peers, true, nil)
 		if err != nil {
 			return err
 		}
@@ -506,7 +529,7 @@ func (a *Agent) applyPeersOnly() error {
 			a.applyMu.Unlock()
 			return nil
 		}
-		if cur != nm && hasUnresolvedEndpoint(cur.Peers, resolved) {
+		if cur != nm {
 			a.mu.Unlock()
 			a.applyMu.Unlock()
 			continue
@@ -524,9 +547,9 @@ func (a *Agent) applyPeersOnly() error {
 }
 
 // syncFilter applies the ACL rule set only when it differs from the last
-// applied one — probe promotions re-apply netmaps every few seconds and must
-// not trigger a full iptables rebuild each time. Filter failure must not
-// abort the apply: degrade to the previous rules with a logged error.
+// applied one so netmap updates that only change peers or hosts do not
+// trigger a full iptables rebuild. Filter failure must not abort the apply:
+// degrade to the previous rules with a logged error.
 func (a *Agent) syncFilter(nm *api.Netmap) {
 	rules := nm.FilterRules
 	if nm.Self.FilterEnabled && a.st.Role == api.RoleHub && a.dns != nil {

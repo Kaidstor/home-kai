@@ -128,9 +128,8 @@ const maxCandidates = 8
 // reflexive endpoint so local LAN interfaces cannot evict it.
 func validCandidates(in []string) []string {
 	var out []string
-	seen := make(map[string]struct{}, len(in))
+	seen := make(map[string]struct{}, min(len(in), maxCandidates))
 	hasPublic := false
-	var firstPublic string
 	for _, c := range in {
 		ap, err := netip.ParseAddrPort(c)
 		if err != nil || ap.Port() == 0 {
@@ -140,23 +139,25 @@ func validCandidates(in []string) []string {
 		if ip.IsLoopback() || ip.IsMulticast() || ip.IsUnspecified() {
 			continue
 		}
+		pub := !ip.IsPrivate() && !ip.IsLinkLocalUnicast()
+		if len(out) >= maxCandidates {
+			if pub {
+				out[len(out)-1] = c
+				break
+			}
+			continue
+		}
 		if _, dup := seen[c]; dup {
 			continue
 		}
 		seen[c] = struct{}{}
-		pub := !ip.IsPrivate() && !ip.IsLinkLocalUnicast()
-		if len(out) < maxCandidates {
-			out = append(out, c)
-			if pub {
-				hasPublic = true
-			}
-		} else if !hasPublic && pub {
-			firstPublic = c
+		out = append(out, c)
+		if pub {
+			hasPublic = true
+		}
+		if len(out) == maxCandidates && hasPublic {
 			break
 		}
-	}
-	if !hasPublic && firstPublic != "" {
-		out[len(out)-1] = firstPublic
 	}
 	return out
 }
@@ -176,12 +177,12 @@ func (a *Agent) probeLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			a.probeStep(time.Now())
+			a.probeStep(ctx, time.Now())
 		}
 	}
 }
 
-func (a *Agent) probeStep(now time.Time) {
+func (a *Agent) probeStep(ctx context.Context, now time.Time) {
 	statuses, err := a.dev.Peers()
 	if err != nil {
 		a.log.Warn("probe: reading device peers failed", "err", err)
@@ -247,7 +248,7 @@ func (a *Agent) probeStep(now time.Time) {
 	a.mu.Unlock()
 
 	if changed && hasNM {
-		if err := a.applyPeersOnly(); err != nil {
+		if err := a.applyPeersOnly(ctx); err != nil {
 			a.log.Error("probe: reapplying peers failed", "err", err)
 		}
 	}
