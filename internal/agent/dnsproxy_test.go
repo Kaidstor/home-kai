@@ -4,11 +4,11 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/miekg/dns"
@@ -314,89 +314,85 @@ func TestDNSProxyCacheExpiration(t *testing.T) {
 }
 
 func TestDNSProxySingleflight(t *testing.T) {
-	const waiters = 7
-	var hits atomic.Int32
-	firstEntered := make(chan struct{})
-	release := make(chan struct{})
+	synctest.Test(t, func(t *testing.T) {
+		const waiters = 7
+		var hits atomic.Int32
+		firstEntered := make(chan struct{})
+		release := make(chan struct{})
 
-	up := startTestUpstream(t, "udp", func(w dns.ResponseWriter, r *dns.Msg) {
-		if hits.Add(1) == 1 {
-			close(firstEntered)
-			<-release
+		clk := newFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
+		p := newTestProxy(nil, clk)
+		p.exchange = func(r *dns.Msg, _ string) *dns.Msg {
+			if hits.Add(1) == 1 {
+				close(firstEntered)
+				<-release
+			}
+			m := new(dns.Msg)
+			m.SetReply(r)
+			// TTL=0 prevents caching so any uncoalesced caller would force hits > 1.
+			m.Answer = []dns.RR{
+				&dns.A{
+					Hdr: dns.RR_Header{Name: "coalesce.example.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 0},
+					A:   net.IPv4(203, 0, 113, 10),
+				},
+			}
+			return m
 		}
-		m := new(dns.Msg)
-		m.SetReply(r)
-		m.Answer = []dns.RR{
-			&dns.A{
-				Hdr: dns.RR_Header{Name: "coalesce.example.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 120},
-				A:   net.IPv4(203, 0, 113, 10),
-			},
+
+		type result struct {
+			wantID   uint16
+			wantName string
+			msg      *dns.Msg
 		}
-		_ = w.WriteMsg(m)
-	})
+		results := make([]result, waiters+1)
+		var wg sync.WaitGroup
 
-	clk := newFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
-	p := newTestProxy([]string{up}, clk)
-
-	type result struct {
-		wantID   uint16
-		wantName string
-		msg      *dns.Msg
-	}
-	results := make([]result, waiters+1)
-	launched := make(chan struct{}, waiters)
-	var wg sync.WaitGroup
-
-	send := func(idx int, id uint16, name string, signalLaunch bool) {
-		defer wg.Done()
-		req := new(dns.Msg)
-		req.SetQuestion(name, dns.TypeA)
-		req.Id = id
-		w := &fakeDNSWriter{}
-		if signalLaunch {
-			launched <- struct{}{}
+		send := func(idx int, id uint16, name string) {
+			defer wg.Done()
+			req := new(dns.Msg)
+			req.SetQuestion(name, dns.TypeA)
+			req.Id = id
+			w := &fakeDNSWriter{}
+			p.handle(w, req)
+			results[idx] = result{wantID: id, wantName: name, msg: w.msg}
 		}
-		p.handle(w, req)
-		results[idx] = result{wantID: id, wantName: name, msg: w.msg}
-	}
 
-	wg.Add(1)
-	go send(0, 1000, "coalesce.example.", false)
-	<-firstEntered
-
-	for i := range waiters {
 		wg.Add(1)
-		name := "CoAlEsCe.example."
-		if i%2 == 1 {
-			name = "COALESCE.EXAMPLE."
-		}
-		go send(i+1, uint16(1001+i), name, true)
-	}
+		go send(0, 1000, "coalesce.example.")
+		<-firstEntered
 
-	for range waiters {
-		<-launched
-	}
-	runtime.Gosched()
-	close(release)
-	wg.Wait()
+		for i := range waiters {
+			wg.Add(1)
+			name := "CoAlEsCe.example."
+			if i%2 == 1 {
+				name = "COALESCE.EXAMPLE."
+			}
+			go send(i+1, uint16(1001+i), name)
+		}
 
-	if got := hits.Load(); got != 1 {
-		t.Fatalf("upstream hits = %d, want 1", got)
-	}
-	for i, res := range results {
-		if res.msg == nil {
-			t.Fatalf("caller %d got nil response", i)
+		// Wait until every waiter is durably blocked inside singleflight.Group.Do.
+		synctest.Wait()
+		close(release)
+		wg.Wait()
+
+		if got := hits.Load(); got != 1 {
+			t.Fatalf("upstream hits = %d, want 1", got)
 		}
-		if res.msg.Id != res.wantID {
-			t.Fatalf("caller %d Id = %d, want %d", i, res.msg.Id, res.wantID)
+		for i, res := range results {
+			if res.msg == nil {
+				t.Fatalf("caller %d got nil response", i)
+			}
+			if res.msg.Id != res.wantID {
+				t.Fatalf("caller %d Id = %d, want %d", i, res.msg.Id, res.wantID)
+			}
+			if res.msg.Question[0].Name != res.wantName {
+				t.Fatalf("caller %d Question = %q, want %q", i, res.msg.Question[0].Name, res.wantName)
+			}
+			if len(res.msg.Answer) != 1 {
+				t.Fatalf("caller %d answers = %d, want 1", i, len(res.msg.Answer))
+			}
 		}
-		if res.msg.Question[0].Name != res.wantName {
-			t.Fatalf("caller %d Question = %q, want %q", i, res.msg.Question[0].Name, res.wantName)
-		}
-		if len(res.msg.Answer) != 1 {
-			t.Fatalf("caller %d answers = %d, want 1", i, len(res.msg.Answer))
-		}
-	}
+	})
 }
 
 func TestDNSProxyCacheEDNSIsolation(t *testing.T) {
@@ -406,7 +402,12 @@ func TestDNSProxyCacheEDNSIsolation(t *testing.T) {
 		m := new(dns.Msg)
 		m.SetReply(r)
 		name := strings.ToLower(r.Question[0].Name)
-		if name == "edge512.example." {
+		switch name {
+		case "formerr-no-opt.example.":
+			m.Rcode = dns.RcodeFormatError
+			_ = w.WriteMsg(m)
+			return
+		case "edge512.example.":
 			if opt := r.IsEdns0(); opt != nil && opt.UDPSize() <= 512 {
 				m.Truncated = true
 			} else {
@@ -418,7 +419,7 @@ func TestDNSProxyCacheEDNSIsolation(t *testing.T) {
 					},
 				}
 			}
-		} else {
+		default:
 			m.Answer = []dns.RR{
 				&dns.A{
 					Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 120},
@@ -522,6 +523,16 @@ func TestDNSProxyCacheEDNSIsolation(t *testing.T) {
 		t.Fatalf("edge512 EDNS(512): hits=%d tc=%v opt=%v, want hits=2 tc=true opt!=nil",
 			hits.Load(), edgeEDNS512Resp.Truncated, edgeEDNS512Resp.IsEdns0())
 	}
+
+	// 4. Fresh upstream response without OPT (e.g. FORMERR) must NOT have OPT synthesized.
+	formerrReq := new(dns.Msg)
+	formerrReq.SetQuestion("formerr-no-opt.example.", dns.TypeA)
+	formerrReq.SetEdns0(1232, false)
+	formerrResp := send(formerrReq)
+	if formerrResp == nil || formerrResp.Rcode != dns.RcodeFormatError || formerrResp.IsEdns0() != nil {
+		t.Fatalf("FORMERR without OPT got rcode=%d opt=%v, want FORMERR with opt=nil",
+			formerrResp.Rcode, formerrResp.IsEdns0())
+	}
 }
 
 func TestDNSProxySingleflightUDPSizeIsolation(t *testing.T) {
@@ -583,6 +594,63 @@ func TestDNSProxySingleflightUDPSizeIsolation(t *testing.T) {
 
 	if plainResp == nil || !plainResp.Truncated || plainResp.IsEdns0() != nil {
 		t.Fatalf("plain 512B response = %+v, want Truncated=true without OPT", plainResp)
+	}
+
+	// TCP must also separate EDNS0 and plain-DNS in singleflight so extended RCODE (BADVERS)
+	// on an EDNS0 flight never leaks to a concurrent plain-DNS TCP caller.
+	tcpEDNSEntered := make(chan struct{})
+	releaseTCPEDNS := make(chan struct{})
+	tcpUp := startTestUpstream(t, "tcp", func(w dns.ResponseWriter, r *dns.Msg) {
+		m := new(dns.Msg)
+		m.SetReply(r)
+		if r.IsEdns0() != nil {
+			close(tcpEDNSEntered)
+			<-releaseTCPEDNS
+			m.Rcode = dns.RcodeBadVers
+			m.SetEdns0(1232, false)
+		} else {
+			m.Answer = []dns.RR{
+				&dns.A{
+					Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 120},
+					A:   net.IPv4(203, 0, 113, 30),
+				},
+			}
+		}
+		_ = w.WriteMsg(m)
+	})
+
+	pTCP := newTestProxy([]string{tcpUp}, newFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)))
+	tcpAddr := &net.TCPAddr{IP: net.IPv4(100, 87, 0, 9), Port: 53000}
+
+	var tcpEDNSResp *dns.Msg
+	var tcpWG sync.WaitGroup
+	tcpWG.Add(1)
+	go func() {
+		defer tcpWG.Done()
+		req := new(dns.Msg)
+		req.SetQuestion("tcp-edns.example.", dns.TypeA)
+		req.SetEdns0(1232, false)
+		w := &fakeDNSWriter{addr: tcpAddr}
+		pTCP.handle(w, req)
+		tcpEDNSResp = w.msg
+	}()
+	<-tcpEDNSEntered
+
+	// Plain TCP query completes independently while EDNS0 TCP query is blocked in upstream.
+	plainTCPReq := new(dns.Msg)
+	plainTCPReq.SetQuestion("tcp-edns.example.", dns.TypeA)
+	plainTCPW := &fakeDNSWriter{addr: tcpAddr}
+	pTCP.handle(plainTCPW, plainTCPReq)
+	if plainTCPW.msg == nil || plainTCPW.msg.Rcode != dns.RcodeSuccess || plainTCPW.msg.IsEdns0() != nil {
+		close(releaseTCPEDNS)
+		tcpWG.Wait()
+		t.Fatalf("plain TCP response while EDNS0 TCP in flight: %+v", plainTCPW.msg)
+	}
+
+	close(releaseTCPEDNS)
+	tcpWG.Wait()
+	if tcpEDNSResp == nil || tcpEDNSResp.Rcode != dns.RcodeBadVers || tcpEDNSResp.IsEdns0() == nil {
+		t.Fatalf("EDNS0 TCP response = %+v, want BADVERS with OPT", tcpEDNSResp)
 	}
 }
 

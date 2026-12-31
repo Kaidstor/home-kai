@@ -40,6 +40,7 @@ type dnsProxy struct {
 
 	upstreams []string
 	now       func() time.Time
+	exchange  func(req *dns.Msg, proto string) *dns.Msg
 	cache     *dnsProxyCache
 	sf        singleflight.Group
 }
@@ -48,13 +49,15 @@ type dnsProxy struct {
 var dnsUpstreams = []string{"1.1.1.1:53", "8.8.8.8:53"}
 
 func newDNSProxy(log *slog.Logger) *dnsProxy {
-	return &dnsProxy{
+	p := &dnsProxy{
 		log:       log,
 		records:   map[string]netip.Addr{},
 		upstreams: dnsUpstreams,
 		now:       time.Now,
 		cache:     newDNSProxyCache(dnsProxyMaxCacheEntries),
 	}
+	p.exchange = p.exchangeUpstream
+	return p
 }
 
 // setHosts replaces the *.kai record set (called on every netmap apply).
@@ -142,7 +145,7 @@ func (p *dnsProxy) forward(w dns.ResponseWriter, req *dns.Msg) {
 	}
 
 	if !isCacheableRequest(req) {
-		p.writeUpstreamOrServfail(w, req, p.exchangeUpstream(req, proto))
+		p.writeUpstreamOrServfail(w, req, p.exchange(req, proto))
 		return
 	}
 
@@ -166,26 +169,36 @@ func (p *dnsProxy) forward(w dns.ResponseWriter, req *dns.Msg) {
 
 	v, err, _ := p.sf.Do(key.sfKey(hasEDNS, maxWire), func() (any, error) {
 		if resp, ok := p.lookupCache(key, req, proto, maxWire); ok {
-			return resp, nil
+			return dnsFlightResult{resp: resp, fromCache: true}, nil
 		}
-		resp := p.exchangeUpstream(req, proto)
+		resp := p.exchange(req, proto)
 		if resp == nil {
 			return nil, errUpstreamFailed
 		}
 		if ttl, ok := cacheableResponseTTL(resp); ok {
 			p.cache.set(key, resp, ttl, p.now())
 		}
-		return resp, nil
+		return dnsFlightResult{resp: resp, fromCache: false}, nil
 	})
 	if err != nil || v == nil {
 		p.writeServfail(w, req)
 		return
 	}
 
+	res := v.(dnsFlightResult)
 	// Singleflight result is shared across coalesced callers; always copy before mutating.
-	out := v.(*dns.Msg).Copy()
-	customizeResponse(out, req)
+	out := res.resp.Copy()
+	if res.fromCache {
+		customizeResponse(out, req)
+	} else {
+		customizeFreshResponse(out, req)
+	}
 	_ = w.WriteMsg(out)
+}
+
+type dnsFlightResult struct {
+	resp      *dns.Msg
+	fromCache bool
 }
 
 func (p *dnsProxy) lookupCache(key dnsProxyCacheKey, req *dns.Msg, proto string, maxWire int) (*dns.Msg, bool) {
@@ -239,13 +252,13 @@ func (k dnsProxyCacheKey) sfKey(hasEDNS bool, maxWire int) string {
 	b.Grow(len(k.name) + 24)
 	b.WriteString(k.proto)
 	b.WriteByte('|')
+	if hasEDNS {
+		b.WriteByte('1')
+	} else {
+		b.WriteByte('0')
+	}
+	b.WriteByte('|')
 	if k.proto == "udp" {
-		if hasEDNS {
-			b.WriteByte('1')
-		} else {
-			b.WriteByte('0')
-		}
-		b.WriteByte('|')
 		b.WriteString(strconv.Itoa(maxWire))
 		b.WriteByte('|')
 	}
@@ -489,21 +502,42 @@ func stripOPT(m *dns.Msg) {
 	m.Extra = out
 }
 
-func customizeResponse(resp, req *dns.Msg) {
+func customizeHeader(resp, req *dns.Msg) {
 	resp.Id = req.Id
 	if len(resp.Question) > 0 && len(req.Question) > 0 {
 		resp.Question[0].Name = req.Question[0].Name
 	}
+}
+
+func attachCleanOPT(resp, req *dns.Msg) {
+	reqOPT := req.IsEdns0()
+	if reqOPT == nil {
+		return
+	}
+	size := reqOPT.UDPSize()
+	if size < 512 {
+		size = 512
+	}
+	if size > dnsProxyMaxEDNSUDPSize {
+		size = dnsProxyMaxEDNSUDPSize
+	}
+	resp.SetEdns0(size, false)
+}
+
+func customizeResponse(resp, req *dns.Msg) {
+	customizeHeader(resp, req)
 	stripOPT(resp)
-	if reqOPT := req.IsEdns0(); reqOPT != nil {
-		size := reqOPT.UDPSize()
-		if size < 512 {
-			size = 512
-		}
-		if size > dnsProxyMaxEDNSUDPSize {
-			size = dnsProxyMaxEDNSUDPSize
-		}
-		resp.SetEdns0(size, false)
+	attachCleanOPT(resp, req)
+}
+
+func customizeFreshResponse(resp, req *dns.Msg) {
+	customizeHeader(resp, req)
+	// Preserve absence of OPT on fresh upstream responses (RFC 6891 §7) so we neither
+	// attach OPT to non-EDNS/FORMERR answers nor inflate them past client UDP limits.
+	hadOPT := resp.IsEdns0() != nil
+	stripOPT(resp)
+	if hadOPT {
+		attachCleanOPT(resp, req)
 	}
 }
 
