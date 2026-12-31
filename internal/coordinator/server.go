@@ -76,8 +76,8 @@ type Server struct {
 	mu     sync.Mutex
 	wakeCh chan struct{} // closed and replaced on every netmap bump
 
-	// enrollMu serializes enrollments: hub uniqueness and IP allocation are
-	// read-then-write checks over shared state.
+	// enrollMu serializes overlay IP allocation and inserts for nodes and
+	// static peers, plus hub-uniqueness checks (read-then-write over shared state).
 	enrollMu sync.Mutex
 
 	sessMu   sync.Mutex

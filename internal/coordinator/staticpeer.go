@@ -24,22 +24,7 @@ func (s *Server) handleStaticPeerCreate(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "name is required")
 		return
 	}
-	hub, err := s.hubNode()
-	if err != nil {
-		s.errInternal(w, err)
-		return
-	}
-	if hub == nil {
-		writeErr(w, http.StatusConflict, "enroll the hub before creating static peers")
-		return
-	}
-
 	pair, err := wgkeys.Generate()
-	if err != nil {
-		s.errInternal(w, err)
-		return
-	}
-	ip, err := s.allocateIP()
 	if err != nil {
 		s.errInternal(w, err)
 		return
@@ -49,16 +34,50 @@ func (s *Server) handleStaticPeerCreate(w http.ResponseWriter, r *http.Request) 
 		s.errInternal(w, err)
 		return
 	}
-	dnsName := s.ensureDNS(r.Context(), ip.String())
 
-	sp := store.StaticPeer{
-		ID: "sp_" + id, Name: req.Name,
-		WGPubKey: pair.Public.String(), WGPrivKey: pair.Private.String(),
-		OverlayIP: ip.String(), DNSName: dnsName, CreatedAt: time.Now(),
-	}
-	if err := s.store.CreateStaticPeer(sp); err != nil {
-		s.errInternal(w, err)
+	var hub *store.Node
+	var sp store.StaticPeer
+	if ok := func() bool {
+		// Hold enrollMu across IP allocation and insert so static peers cannot
+		// collide on overlay IPs with concurrent node enrollments; DNS runs after unlock.
+		s.enrollMu.Lock()
+		defer s.enrollMu.Unlock()
+
+		var err error
+		hub, err = s.hubNode()
+		if err != nil {
+			s.errInternal(w, err)
+			return false
+		}
+		if hub == nil {
+			writeErr(w, http.StatusConflict, "enroll the hub before creating static peers")
+			return false
+		}
+		ip, err := s.allocateIP()
+		if err != nil {
+			s.errInternal(w, err)
+			return false
+		}
+		sp = store.StaticPeer{
+			ID: "sp_" + id, Name: req.Name,
+			WGPubKey: pair.Public.String(), WGPrivKey: pair.Private.String(),
+			OverlayIP: ip.String(), CreatedAt: time.Now(),
+		}
+		if err := s.store.CreateStaticPeer(sp); err != nil {
+			s.errInternal(w, err)
+			return false
+		}
+		return true
+	}(); !ok {
 		return
+	}
+
+	dnsName := s.ensureDNS(r.Context(), sp.OverlayIP)
+	if dnsName != "" {
+		if err := s.store.SetStaticPeerDNSName(sp.ID, dnsName); err != nil {
+			s.log.Warn("static peer: save dns name failed", "id", sp.ID, "fqdn", dnsName, "err", err)
+			dnsName = ""
+		}
 	}
 	if _, err := s.bumpNetmap(); err != nil {
 		s.errInternal(w, err)
@@ -149,14 +168,14 @@ func (s *Server) handleStaticPeerDelete(w http.ResponseWriter, r *http.Request) 
 		s.errInternal(w, err)
 		return
 	}
+	if _, err := s.bumpNetmap(); err != nil {
+		s.errInternal(w, err)
+		return
+	}
 	if sp.DNSName != "" {
 		if err := s.dns.DeleteA(r.Context(), sp.DNSName); err != nil {
 			s.log.Warn("dns record deletion failed", "fqdn", sp.DNSName, "err", err)
 		}
-	}
-	if _, err := s.bumpNetmap(); err != nil {
-		s.errInternal(w, err)
-		return
 	}
 	s.log.Info("static peer deleted", "id", sp.ID, "name", sp.Name)
 	s.logEvent(evStaticPeerDelete, "admin", fmt.Sprintf("static peer %s удалён", sp.Name))

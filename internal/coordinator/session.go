@@ -12,6 +12,8 @@ import (
 
 // Web-UI session auth and the enroll/admin bearer middleware.
 
+const touchInterval = 30 * time.Second
+
 func (s *Server) withNode(h func(http.ResponseWriter, *http.Request, store.Node)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok := bearer(r)
@@ -24,7 +26,10 @@ func (s *Server) withNode(h func(http.ResponseWriter, *http.Request, store.Node)
 			writeErr(w, http.StatusUnauthorized, "unknown node")
 			return
 		}
-		_ = s.store.TouchNode(node.ID, time.Now())
+		now := time.Now()
+		if node.LastSeen.IsZero() || now.Sub(node.LastSeen) >= touchInterval {
+			_ = s.store.TouchNode(node.ID, now)
+		}
 		h(w, r, node)
 	}
 }
